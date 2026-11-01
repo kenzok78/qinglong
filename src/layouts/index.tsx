@@ -18,6 +18,9 @@ import defaultProps from './defaultProps';
 import './index.less';
 import { init } from '../utils/init';
 import WebSocketManager from '../utils/websocket';
+import { observePageLoadTiming } from '../utils/navigationTiming';
+import UpgradeNotice from '@/components/UpgradeNotice';
+import { completionKey, reloadKey, upgradeStore } from '@/hooks/useUpgrade';
 
 export interface SharedContext {
   headerStyle: React.CSSProperties;
@@ -48,10 +51,14 @@ export default function () {
   const [loading, setLoading] = useState<boolean>(true);
   const [systemInfo, setSystemInfo] = useState<TSystemInfo>();
   const [siteTitle, setSiteTitle] = useState(
-    () => localStorage.getItem('qinglong_panel_title')?.trim() || intl.get('青龙'),
+    () =>
+      localStorage.getItem('qinglong_panel_title')?.trim() || intl.get('青龙'),
   );
   const [collapsed, setCollapsed] = useState(false);
   const [initLoading, setInitLoading] = useState<boolean>(true);
+  const observeUpgrade =
+    Boolean(user.username) &&
+    !['/login', '/initialization'].includes(location.pathname);
   const {
     enable: enableDarkMode,
     disable: disableDarkMode,
@@ -161,6 +168,18 @@ export default function () {
   }, []);
 
   useEffect(() => {
+    // A reload during restart may initially land on the health error page.
+    // Keep recovering the accepted job even before the sidebar can mount.
+    if (
+      observeUpgrade ||
+      sessionStorage.getItem(reloadKey) ||
+      sessionStorage.getItem(completionKey)
+    ) {
+      return upgradeStore.subscribe(() => {});
+    }
+  }, [observeUpgrade]);
+
+  useEffect(() => {
     reloadSystemConfig();
   }, []);
 
@@ -219,19 +238,17 @@ export default function () {
   }, [user]);
 
   useEffect(() => {
-    window.onload = () => {
-      const timing = performance.timing;
-      console.log(`白屏时间: ${timing.responseStart - timing.navigationStart}`);
-      console.log(
-        `请求完毕至DOM加载: ${timing.domInteractive - timing.responseEnd}`,
-      );
-      console.log(
-        `解释dom树耗时: ${timing.domComplete - timing.domInteractive}`,
-      );
-      console.log(
-        `从开始至load总耗时: ${timing.loadEventEnd - timing.navigationStart}`,
-      );
-    };
+    return observePageLoadTiming((durations) => {
+      const metrics = [
+        ['白屏时间', durations.responseTime],
+        ['请求完毕至DOM加载', durations.domReadyTime],
+        ['解释DOM树耗时', durations.domParseTime],
+        ['从开始至load总耗时', durations.loadTime],
+      ] as const;
+      for (const [label, duration] of metrics) {
+        if (duration !== undefined) console.log(intl.get(label, { duration }));
+      }
+    });
   }, []);
 
   if (initLoading) {
@@ -321,6 +338,12 @@ export default function () {
         </>
       }
       title={false}
+      menuFooterRender={(props) => (
+        <UpgradeNotice
+          collapsed={Boolean(props?.collapsed)}
+          systemInfo={systemInfo}
+        />
+      )}
       menuItemRender={(menuItemProps: any, defaultDom: any) => {
         if (
           menuItemProps.isUrl ||
@@ -351,7 +374,9 @@ export default function () {
                   user.avatar ? `${config.apiPrefix}static/${user.avatar}` : ''
                 }
               />
-              <span style={{ marginLeft: 5 }}>{user.username}</span>
+              <span className="side-menu-username" title={user.username}>
+                {user.username}
+              </span>
             </span>
           </Dropdown>
         )
@@ -377,7 +402,9 @@ export default function () {
                       : ''
                   }
                 />
-                <span style={{ marginLeft: 5 }}>{user.username}</span>
+                <span className="side-menu-username" title={user.username}>
+                  {user.username}
+                </span>
               </span>
             </Dropdown>
           )}
