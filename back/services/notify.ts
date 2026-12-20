@@ -1,19 +1,40 @@
 import { persistNotificationAudit } from '../shared/notificationAudit';
 import crypto from 'crypto';
-import nodemailer from 'nodemailer';
-import { Inject, Service } from 'typedi';
+import { Service } from 'typedi';
 import { parseBody, parseHeaders } from '../config/util';
 import { NotificationInfo } from '../data/notify';
 import { t } from '../shared/i18n';
-import UserService from './user';
+import { readNotificationMode } from '../data/notificationSettings';
 import { httpClient } from '../config/http';
 import { ProxyAgent } from 'undici';
 
+const SERVERCHAN_MAX_KEY_RE = /^scx-([1-9][0-9]{0,19})-(.+)$/;
+const SERVERCHAN_SC3_KEY_RE = /^sctp([0-9]+)t/;
+
+export function resolveServerChanUrl(rawKey?: string): string {
+  const sendKey = (rawKey || '').trim();
+  if (!sendKey) {
+    throw new Error('ServerChan SendKey is required');
+  }
+  if (sendKey.startsWith('scx-')) {
+    const match = sendKey.match(SERVERCHAN_MAX_KEY_RE);
+    if (!match) {
+      throw new Error('Invalid ServerChan Max SendKey format');
+    }
+    return `https://${match[1]}.max.ft07.com/${sendKey}.send`;
+  }
+  if (sendKey.startsWith('sctp')) {
+    const match = sendKey.match(SERVERCHAN_SC3_KEY_RE);
+    if (!match) {
+      throw new Error('Invalid ServerChan 3 SendKey format');
+    }
+    return `https://${match[1]}.push.ft07.com/send/${sendKey}.send`;
+  }
+  return `https://sctapi.ftqq.com/${sendKey}.send`;
+}
+
 @Service()
 export default class NotificationService {
-  @Inject((type) => UserService)
-  private userService!: UserService;
-
   private modeMap = new Map([
     ['gotify', this.gotify],
     ['goCqHttpBot', this.goCqHttpBot],
@@ -39,6 +60,7 @@ export default class NotificationService {
     ['wxPusherSpt', this.wxPusherSpt],
     ['openiLink', this.openiLink],
     ['wpush', this.wpush],
+    ['opush', this.opush],
   ]);
 
   private title = '';
@@ -59,7 +81,7 @@ export default class NotificationService {
     let type: string | undefined;
     let success = false;
     try {
-      const saved = await this.userService.getNotificationMode();
+      const saved = await readNotificationMode();
       type = notificationInfo?.type || saved.type;
       if (type) {
         this.title = title;
@@ -165,11 +187,7 @@ export default class NotificationService {
 
   private async serverChan() {
     const { serverChanKey } = this.params;
-    const matchResult = serverChanKey.match(/^sctp(\d+)t/i);
-    const url =
-      matchResult && matchResult[1]
-        ? `https://${matchResult[1]}.push.ft07.com/send/${serverChanKey}.send`
-        : `https://sctapi.ftqq.com/${serverChanKey}.send`;
+    const url = resolveServerChanUrl(serverChanKey);
 
     try {
       const res = await httpClient.post(url, {
@@ -179,7 +197,7 @@ export default class NotificationService {
         )}&desp=${encodeURIComponent(this.content)}`,
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       });
-      if (res.errno === 0 || res.data.errno === 0) {
+      if (res?.errno === 0 || res?.code === 0 || res?.data?.errno === 0) {
         return true;
       } else {
         throw new Error(JSON.stringify(res));
@@ -622,6 +640,7 @@ export default class NotificationService {
     const recipients = this.parseMailRecipients(emailTo) || emailUser;
 
     try {
+      const nodemailer: typeof import('nodemailer') = require('nodemailer');
       const transporter = nodemailer.createTransport({
         service: emailService,
         auth: {
@@ -983,6 +1002,34 @@ export default class NotificationService {
         json,
       });
       if (res.code === 0) {
+        return true;
+      } else {
+        throw new Error(JSON.stringify(res));
+      }
+    } catch (error: any) {
+      throw new Error(error.response ? error.response.body : error);
+    }
+  }
+
+  private async opush() {
+    const { opushKey, opushGroup, opushLevel, opushUrl } = this.params;
+    // 只填推送 key 时补上官方服务器；完整网址（团队频道、私有部署）原样使用
+    const url = opushKey.startsWith('http')
+      ? opushKey
+      : `https://opu.sh/${opushKey}`;
+    const json: Record<string, string> = {
+      title: `${this.title}`,
+      body: `${this.content}`,
+    };
+    if (opushGroup) json.group = `${opushGroup}`;
+    if (opushLevel) json.level = `${opushLevel}`;
+    if (opushUrl) json.url = `${opushUrl}`;
+    try {
+      const res = await httpClient.post(url, {
+        ...this.gotOption,
+        json,
+      });
+      if (res.code === 200) {
         return true;
       } else {
         throw new Error(JSON.stringify(res));

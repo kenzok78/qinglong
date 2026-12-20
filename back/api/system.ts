@@ -4,12 +4,13 @@ import { Logger } from 'winston';
 import * as fs from 'fs/promises';
 import config from '../config';
 import SystemService from '../services/system';
+import { containerResources } from '../shared/containerResources';
 import { celebrate, Joi } from 'celebrate';
 import UserService from '../services/user';
 import { t } from '../shared/i18n';
 import { isDefaultAuthInfo } from '../shared/auth';
 import { getUniqPath, handleLogPath, parseVersion } from '../config/util';
-import { findCronId } from '../shared/cronCommand';
+import { findCronId } from '../cron/execution/cronCommand';
 import dayjs from 'dayjs';
 import multer from 'multer';
 import { logStreamManager } from '../shared/logStreamManager';
@@ -62,7 +63,14 @@ export default (app: Router) => {
       try {
         const systemService = Container.get(SystemService);
         const data = await systemService.getSystemConfig();
-        res.send({ code: 200, data });
+        res.send({
+          code: 200,
+          data: {
+            ...data,
+            effectiveCronConcurrency: systemService.cronConcurrency,
+            availableCpus: containerResources().cpus,
+          },
+        });
       } catch (e) {
         return next(e);
       }
@@ -422,6 +430,7 @@ export default (app: Router) => {
 
   route.put(
     '/auth/reset',
+    rateLimit({ windowMs: 15 * 60 * 1000, limit: 60 }),
     celebrate({
       body: Joi.object({
         retries: Joi.number().optional(),

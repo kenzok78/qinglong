@@ -21,7 +21,7 @@ Apps permission is not offered in the current panel UI's scope list. Use already
 
 `auth logout` removes the saved application file only. It does not revoke server tokens or clear the parent environment; a direct token remains active until removed or revoked. Resetting an app secret invalidates that app's old tokens, requiring login with the new secret. Do not report remote access as revoked merely because logout succeeded.
 
-Remote URLs require HTTPS; loopback HTTP is allowed. Use the panel root URL with any base path, without /open. Requests do not follow redirects. 401/403 does not trigger a retry or fallback; direct-token expiry needs a replacement token, while cached application expiry refreshes using its saved credentials.
+Remote URLs require HTTPS by default; loopback HTTP is allowed. For a trusted network path, the user can explicitly opt in with `ql login --url http://panel.example:5799 --allow-http`. The exception is stored for that exact panel URL and does not apply to direct token connections. Do not opt in on the user’s behalf without explicit approval. Use the panel root URL with any base path, without /open. Requests do not follow redirects. 401/403 does not trigger a retry or fallback; direct-token expiry needs a replacement token, while cached application expiry refreshes using its saved credentials.
 
 ## Inspect and diagnose
 
@@ -36,7 +36,9 @@ Remote URLs require HTTPS; loopback HTTP is allowed. Use the panel root URL with
 
 Use `<cli> task run <id> --json` or `<cli> task stop <id> --json` when the user authorizes that operation on the identified task. A request to diagnose does not authorize a rerun. Respect authorization already given; clarify only unresolved targets or scope.
 
-`accepted: true` means the API accepted the request, not that the task finished successfully. Follow with `task get` and, when needed, `task logs`; report what is observable. On a timeout or uncertain response, inspect status before considering another operation. Never blindly retry run/stop: 2.x does not provide CLI execution idempotency.
+`accepted: true` means the API accepted the request, not that the task finished successfully. New panels return `triggerId`, admission `state` and `reason`. Use `task run <id> --wait --timeout 300 --json` to submit once and wait for that run, or `task wait <id> --trigger-id <triggerId> --timeout 300 --json` to resume waiting without executing again. Read its log with `task logs <id> --trigger-id <triggerId> --tail 200 --json`. Only `finished` with exit code 0 succeeds; other terminal outcomes exit 1, with observed outcome and triggerId in JSON stderr `data`. Wait timeouts and interrupted reads retain the trigger ID and `waitStatus`, and never stop or rerun the task. A 401/403 still exits 3. The wait timeout defaults to 300 seconds (maximum 86400); on run it requires --wait.
+
+Older panels without a run triggerId keep the immediate-run contract; --wait fails explicitly after submission, without guessing the newest trigger or replaying the run. Selected logs must confirm their triggerId or the CLI refuses to print them. Plain task logs retains latest-log behavior. On a timeout or uncertain response, inspect status before considering another operation. Never blindly retry run/stop: the CLI does not provide execution idempotency.
 
 ## Subscriptions
 

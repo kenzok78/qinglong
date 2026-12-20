@@ -1,13 +1,28 @@
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const Module = require('module');
 const path = require('path');
 const client = require('./client.js');
 require(`./env.js`);
 
-// 注册 ESM loader，使全局安装的包也可通过 import 导入
+// Node 22.15+ can resolve ESM on the current thread, without a loader worker.
+// CommonJS keeps preferGlobalNodeModules and its panel-dependency isolation.
 try {
-  Module.register(new URL('esm-loader.mjs', `file://${__dirname}/`).href);
-} catch (_) {}
+  if (typeof Module.registerHooks !== 'function') {
+    throw new Error('Synchronous module hooks unavailable');
+  }
+  const { resolve } = require('./esm-loader.mjs');
+  Module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      return context.conditions.includes('require')
+        ? nextResolve(specifier, context)
+        : resolve(specifier, context, nextResolve);
+    },
+  });
+} catch (_) {
+  try {
+    Module.register(new URL('esm-loader.mjs', `file://${__dirname}/`).href);
+  } catch (_) {}
+}
 
 function preferGlobalNodeModules() {
   const { QL_NODE_GLOBAL_PATH } = process.env;
@@ -15,9 +30,11 @@ function preferGlobalNodeModules() {
     return;
   }
 
+  const clientModule = require.cache[require.resolve('./client.js')];
   const originalResolveFilename = Module._resolveFilename;
   Module._resolveFilename = function (request, parent, isMain, options) {
     if (
+      !clientModule.loadingPanelDependencies &&
       !Module.builtinModules.includes(request) &&
       !request.startsWith('node:') &&
       !request.startsWith('.') &&
@@ -71,31 +88,60 @@ function run() {
     process.env.NODE_OPTIONS = PREV_NODE_OPTIONS;
 
     const splitStr = '__sitecustomize__';
-    const fileName = process.argv[1].replace(`${dir_scripts}/`, '');
-    const tempFile = `/tmp/env_${process.pid}.json`;
+    // ts-node is argv[1] during preload; the task runner knows the actual script.
+    const fileName = (process.env.QL_SCRIPT_ENTRY || process.argv[1]).replace(
+      `${dir_scripts}/`,
+      '',
+    );
+    const tempFile = `/tmp/env_${process.pid}.data`;
 
-    const commands = [
-      `source ${file_task_before} ${fileName}`,
-      task_before ? `eval '${task_before.replace(/'/g, "'\\''")}'` : null,
-      `echo -e '${splitStr}'`,
-      `node -e "require('fs').writeFileSync('${tempFile}', JSON.stringify(process.env))"`,
-    ].filter(Boolean);
+    // Pass paths as arguments: shell syntax in a filename must stay literal.
+    const command = `file="$1"; output="$2"; inline="$3"; shift 3
+source "$file" "$@" &&
+{ if [ -n "$inline" ]; then eval "$inline"; fi; } &&
+printf '%s\\n' '__sitecustomize__' &&
+{ command env -0 > "$output" 2>/dev/null ||
+node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify(process.env))' "$output"; }`;
 
     if (task_before) {
-      console.log(process.env.QL_LANG === 'en' ? 'Executing before command\n' : '执行前置命令\n');
+      console.log(
+        process.env.QL_LANG === 'en'
+          ? 'Executing before command\n'
+          : '执行前置命令\n',
+      );
     }
 
-    const res = execSync(commands.join(' && '), {
-      encoding: 'utf-8',
-      maxBuffer: 50 * 1024 * 1024,
-      shell: '/bin/bash',
-    });
+    const res = execFileSync(
+      '/bin/bash',
+      [
+        '-c',
+        command,
+        'ql-before',
+        file_task_before,
+        tempFile,
+        task_before || '',
+        fileName,
+      ],
+      { encoding: 'utf-8', maxBuffer: 50 * 1024 * 1024 },
+    );
 
     const [output] = res.split(splitStr);
 
     try {
       const envStr = require('fs').readFileSync(tempFile, 'utf-8');
-      const newEnvObject = JSON.parse(envStr);
+      // NUL separates environment entries without escaping Unicode, newlines
+      // or '=' in values. Keep JSON for env implementations without -0.
+      const newEnvObject = envStr.includes('\0')
+        ? Object.fromEntries(
+            envStr
+              .split('\0')
+              .filter(Boolean)
+              .map((entry) => {
+                const separator = entry.indexOf('=');
+                return [entry.slice(0, separator), entry.slice(separator + 1)];
+              }),
+          )
+        : JSON.parse(envStr);
       if (typeof newEnvObject === 'object' && newEnvObject !== null) {
         for (const key in newEnvObject) {
           if (
@@ -122,7 +168,11 @@ function run() {
       console.log(output);
     }
     if (task_before) {
-      console.log(process.env.QL_LANG === 'en' ? 'Before command finished\n' : '执行前置命令结束\n');
+      console.log(
+        process.env.QL_LANG === 'en'
+          ? 'Before command finished\n'
+          : '执行前置命令结束\n',
+      );
     }
   } catch (error) {
     if (!error.message.includes('spawnSync /bin/bash E2BIG')) {
@@ -131,7 +181,11 @@ function run() {
       // environment variable is too large
     }
     if (task_before) {
-      console.log(process.env.QL_LANG === 'en' ? 'Before command finished\n' : '执行前置命令结束\n');
+      console.log(
+        process.env.QL_LANG === 'en'
+          ? 'Before command finished\n'
+          : '执行前置命令结束\n',
+      );
     }
   }
 
@@ -170,4 +224,11 @@ try {
   };
 } catch (error) {
   console.log(`run builtin code error: `, error, '\n');
+}
+
+if (process.env.QL_SCRIPT_ENTRY && process.env.QL_SCRIPT_START_FILE) {
+  require('./script-start.cjs')(
+    process.env.QL_SCRIPT_ENTRY,
+    process.env.QL_SCRIPT_START_FILE,
+  );
 }

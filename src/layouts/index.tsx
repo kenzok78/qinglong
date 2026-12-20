@@ -7,10 +7,20 @@ import {
   MenuUnfoldOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import ProLayout, { PageLoading } from '@ant-design/pro-layout';
+import PageLoading from '@/loading';
+import ProLayout from '@ant-design/pro-components/layout';
 import { history, Link, Outlet, useLocation } from '@umijs/max';
-import * as DarkReader from '@umijs/ssr-darkreader';
-import { Avatar, Badge, Dropdown, Image, MenuProps, Tooltip } from 'antd';
+import {
+  App,
+  ConfigProvider,
+  theme as antTheme,
+  Avatar,
+  Badge,
+  Dropdown,
+  Image,
+  MenuProps,
+  Tooltip,
+} from 'antd';
 import React, { useEffect, useState } from 'react';
 import intl from 'react-intl-universal';
 import vhCheck from 'vh-check';
@@ -43,7 +53,72 @@ interface TSystemInfo {
   changeLogLink: string;
 }
 
-export default function () {
+const MenuLabel = React.forwardRef<
+  HTMLElement,
+  React.HTMLAttributes<HTMLElement> & { children: React.ReactElement }
+>(function MenuLabel({ children, onMouseEnter, onFocus, ...props }, ref) {
+  const [title, setTitle] = useState('');
+  const measure = (event: React.SyntheticEvent<HTMLElement>) => {
+    const label = event.currentTarget.querySelector<HTMLElement>(
+      '.ant-pro-base-menu-inline-item-text',
+    );
+    setTitle(
+      label && label.scrollWidth > label.clientWidth
+        ? label.textContent || ''
+        : '',
+    );
+  };
+
+  return (
+    <Tooltip title={title} placement="right" trigger={['hover', 'focus']}>
+      {React.cloneElement(children, {
+        ...props,
+        ref,
+        onMouseEnter: (event: React.MouseEvent<HTMLElement>) => {
+          measure(event);
+          onMouseEnter?.(event);
+        },
+        onFocus: (event: React.FocusEvent<HTMLElement>) => {
+          measure(event);
+          onFocus?.(event);
+        },
+      })}
+    </Tooltip>
+  );
+});
+
+function PanelTheme({ children }: React.PropsWithChildren) {
+  const { theme } = useTheme();
+  return (
+    <ConfigProvider
+      theme={{
+        cssVar: {
+          key: theme === 'vs-dark' ? 'ql-theme-dark' : 'ql-theme-light',
+        },
+        algorithm:
+          theme === 'vs-dark'
+            ? antTheme.darkAlgorithm
+            : antTheme.defaultAlgorithm,
+      }}
+    >
+      <App>{children}</App>
+    </ConfigProvider>
+  );
+}
+
+ConfigProvider.config({
+  holderRender: (children) => <PanelTheme>{children}</PanelTheme>,
+});
+
+export default function Layout() {
+  return (
+    <PanelTheme>
+      <PanelLayout />
+    </PanelTheme>
+  );
+}
+
+function PanelLayout() {
   const location = useLocation();
   const ctx = useCtx();
   const { theme, reloadTheme } = useTheme();
@@ -54,19 +129,11 @@ export default function () {
     () =>
       localStorage.getItem('qinglong_panel_title')?.trim() || intl.get('青龙'),
   );
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(ctx.isPhone);
   const [initLoading, setInitLoading] = useState<boolean>(true);
   const observeUpgrade =
     Boolean(user.username) &&
     !['/login', '/initialization'].includes(location.pathname);
-  const {
-    enable: enableDarkMode,
-    disable: disableDarkMode,
-    exportGeneratedCSS: collectCSS,
-    setFetchMethod,
-    auto: followSystemColorScheme,
-  } = DarkReader || {};
-
   const logout = () => {
     request.post(`${config.apiPrefix}user/logout`).then(() => {
       localStorage.removeItem(config.authKey);
@@ -180,8 +247,8 @@ export default function () {
   }, [observeUpgrade]);
 
   useEffect(() => {
-    reloadSystemConfig();
-  }, []);
+    if (user.username) reloadSystemConfig();
+  }, [user.username]);
 
   useEffect(() => {
     if (!['/login', '/initialization', '/error'].includes(location.pathname)) {
@@ -202,26 +269,6 @@ export default function () {
 
   useEffect(() => {
     vhCheck();
-
-    const _theme = localStorage.getItem('qinglong_dark_theme') || 'auto';
-    if (typeof window === 'undefined') return;
-    if (typeof window.matchMedia === 'undefined') return;
-    if (!DarkReader) {
-      return () => null;
-    }
-    setFetchMethod(fetch);
-
-    if (_theme === 'dark') {
-      enableDarkMode({});
-    } else if (_theme === 'light') {
-      disableDarkMode();
-    } else {
-      followSystemColorScheme({});
-    }
-
-    return () => {
-      disableDarkMode();
-    };
   }, []);
 
   useEffect(() => {
@@ -278,12 +325,6 @@ export default function () {
     }
   }
 
-  const isFirefox = navigator.userAgent.includes('Firefox');
-  const isSafari =
-    navigator.userAgent.includes('Safari') &&
-    !navigator.userAgent.includes('Chrome');
-  const isQQBrowser = navigator.userAgent.includes('QQBrowser');
-
   const menu: MenuProps = {
     items: [
       {
@@ -299,41 +340,53 @@ export default function () {
     <PageLoading />
   ) : (
     <ProLayout
+      location={location}
+      token={{
+        bgLayout: 'var(--ql-sidebar-bg)',
+        header: {
+          heightLayoutHeader: 48,
+          colorBgHeader: 'var(--ql-content-bg)',
+        },
+        sider: {
+          colorMenuBackground: 'var(--ql-sidebar-bg)',
+          colorTextMenu: 'var(--ql-nav-text)',
+          colorTextMenuItemHover: 'var(--ql-nav-hover-text)',
+          colorTextMenuSelected: 'var(--ql-nav-selected-text)',
+          colorBgMenuItemHover: 'var(--ql-nav-hover-bg)',
+          colorBgMenuItemActive: 'var(--ql-nav-pressed-bg)',
+          colorBgMenuItemSelected: 'var(--ql-nav-selected-bg)',
+        },
+      }}
+      menuProps={{ theme: 'light' }}
       selectedKeys={[location.pathname]}
       loading={loading}
       logo={
         <>
           <Image preview={false} src="https://qn.whyour.cn/logo.png" />
-          <div className="title">
-            <span className="title">{intl.get('青龙')}</span>
-            <span
-              onClick={(e) => {
-                e.stopPropagation();
-                window.open(systemInfo?.changeLogLink, '_blank');
-              }}
-            >
+          <div className="brand-title">
+            <span className="brand-name">{intl.get('青龙')}</span>
+            {systemInfo?.version && (
               <Tooltip
-                title={
-                  systemInfo?.branch === 'develop'
+                title={`v${systemInfo.version} · ${
+                  systemInfo.branch === 'develop'
                     ? intl.get('开发版')
                     : intl.get('正式版')
-                }
+                }`}
               >
-                <Badge size="small" dot={systemInfo?.branch === 'develop'}>
-                  <span
-                    style={{
-                      fontSize: isFirefox ? 9 : 12,
-                      color: '#666',
-                      marginLeft: 2,
-                      zoom: isSafari ? 0.66 : 0.8,
-                      letterSpacing: isQQBrowser ? -2 : 0,
-                    }}
-                  >
-                    v{systemInfo?.version}
-                  </span>
-                </Badge>
+                <span
+                  className="brand-version-link"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    window.open(systemInfo.changeLogLink, '_blank');
+                  }}
+                >
+                  <Badge size="small" dot={systemInfo.branch === 'develop'}>
+                    <span className="brand-version">v{systemInfo.version}</span>
+                  </Badge>
+                </span>
               </Tooltip>
-            </span>
+            )}
           </div>
         </>
       }
@@ -345,14 +398,15 @@ export default function () {
         />
       )}
       menuItemRender={(menuItemProps: any, defaultDom: any) => {
-        if (
+        const item =
           menuItemProps.isUrl ||
           !menuItemProps.path ||
-          location.pathname === menuItemProps.path
-        ) {
-          return defaultDom;
-        }
-        return <Link to={menuItemProps.path}>{defaultDom}</Link>;
+          location.pathname === menuItemProps.path ? (
+            defaultDom
+          ) : (
+            <Link to={menuItemProps.path}>{defaultDom}</Link>
+          );
+        return collapsed ? item : <MenuLabel>{item}</MenuLabel>;
       }}
       pageTitleRender={(props, pageName, info) => {
         const title =
@@ -362,61 +416,83 @@ export default function () {
       }}
       onCollapse={setCollapsed}
       collapsed={collapsed}
-      rightContentRender={() =>
-        ctx.isPhone && (
-          <Dropdown menu={menu} placement="bottomRight" trigger={['click']}>
-            <span className="side-menu-user-wrapper">
-              <Avatar
-                shape="square"
-                size="small"
-                icon={<UserOutlined />}
-                src={
-                  user.avatar ? `${config.apiPrefix}static/${user.avatar}` : ''
-                }
-              />
-              <span className="side-menu-username" title={user.username}>
-                {user.username}
-              </span>
-            </span>
-          </Dropdown>
-        )
-      }
-      collapsedButtonRender={(collapsed) => (
-        <span
-          className="side-menu-container"
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-        >
-          {!collapsed && !ctx.isPhone && (
-            <Dropdown menu={menu} placement="topLeft" trigger={['hover']}>
-              <span className="side-menu-user-wrapper">
-                <Avatar
-                  shape="square"
-                  size="small"
-                  icon={<UserOutlined />}
-                  src={
-                    user.avatar
-                      ? `${config.apiPrefix}static/${user.avatar}`
-                      : ''
-                  }
-                />
-                <span className="side-menu-username" title={user.username}>
-                  {user.username}
+      actionsRender={
+        ctx.isPhone
+          ? () => [
+              <Dropdown
+                key="user"
+                menu={menu}
+                placement="bottomRight"
+                trigger={['click']}
+              >
+                <span className="side-menu-user-wrapper">
+                  <Avatar
+                    shape="square"
+                    size="small"
+                    icon={<UserOutlined />}
+                    src={
+                      user.avatar
+                        ? `${config.apiPrefix}static/${user.avatar}`
+                        : ''
+                    }
+                  />
+                  <span className="side-menu-username" title={user.username}>
+                    {user.username}
+                  </span>
                 </span>
-              </span>
-            </Dropdown>
-          )}
+              </Dropdown>,
+            ]
+          : undefined
+      }
+      collapsedButtonRender={(collapsed) => {
+        const label = collapsed ? intl.get('展开侧栏') : intl.get('收起侧栏');
+        return (
           <span
-            className="side-menu-collapse-button"
-            onClick={() => setCollapsed(!collapsed)}
+            className="side-menu-container"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
           >
-            {collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+            {!collapsed && !ctx.isPhone && (
+              <Dropdown menu={menu} placement="topLeft" trigger={['hover']}>
+                <span className="side-menu-user-wrapper">
+                  <Avatar
+                    shape="square"
+                    size="small"
+                    icon={<UserOutlined />}
+                    src={
+                      user.avatar
+                        ? `${config.apiPrefix}static/${user.avatar}`
+                        : ''
+                    }
+                  />
+                  <span className="side-menu-username" title={user.username}>
+                    {user.username}
+                  </span>
+                </span>
+              </Dropdown>
+            )}
+            <Tooltip
+              title={label}
+              placement="right"
+              trigger={['hover', 'focus']}
+            >
+              <button
+                type="button"
+                className="side-menu-collapse-button"
+                aria-label={label}
+                aria-expanded={!collapsed}
+                onClick={() => setCollapsed(!collapsed)}
+              >
+                {collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+              </button>
+            </Tooltip>
           </span>
-        </span>
-      )}
+        );
+      }}
       {...defaultProps}
+      navTheme={theme === 'vs-dark' ? 'realDark' : 'light'}
     >
       <Outlet
         context={{

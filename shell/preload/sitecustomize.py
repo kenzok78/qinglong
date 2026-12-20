@@ -37,6 +37,7 @@ def expand_range(range_str, max_value):
 
 
 def run():
+    task_before = os.getenv("task_before", "")
     try:
         prev_pythonpath = os.getenv("PREV_PYTHONPATH", "")
         os.environ["PYTHONPATH"] = prev_pythonpath
@@ -45,34 +46,32 @@ def run():
         file_name = sys.argv[0].replace(f"{os.getenv('dir_scripts')}/", "")
         
         # 创建临时文件路径
-        temp_file = f"/tmp/env_{os.getpid()}.json"
+        temp_file = f"/tmp/env_{os.getpid()}.data"
         
-        # 构建命令数组
-        commands = [
-            f'source {os.getenv("file_task_before")} {file_name}'
-        ]
-        
-        task_before = os.getenv("task_before")
         if task_before:
-            escaped_task_before = task_before.replace('"', '\\"').replace("$", "\\$")
-            commands.append(f"eval '{escaped_task_before}'")
             print("Executing before command\n" if os.environ.get("QL_LANG") == "en" else "执行前置命令\n")
-            
-        commands.append(f"echo -e '{split_str}'")
-        
-        # 修改 Python 命令，使用单行并正确处理引号
-        python_cmd = f"python3 -c 'import os,json; f=open(\\\"{temp_file}\\\",\\\"w\\\"); json.dump(dict(os.environ),f); f.close()'"
-        commands.append(python_cmd)
-        
-        command = " && ".join(cmd for cmd in commands if cmd)
-        command = f'bash -c "{command}"'
-
-        res = subprocess.check_output(command, shell=True, encoding="utf-8")
+        # Pass paths as arguments, without interpreting filename shell syntax.
+        command = """file="$1"; output="$2"; inline="$3"; shift 3
+source "$file" "$@" &&
+{ if [ -n "$inline" ]; then eval "$inline"; fi; } &&
+printf '%s\\n' '__sitecustomize__' &&
+{ command env -0 > "$output" 2>/dev/null ||
+python3 -c 'import os,json,sys; f=open(sys.argv[1],"w"); json.dump(dict(os.environ),f); f.close()' "$output"; }
+"""
+        res = subprocess.check_output(
+            ["/bin/bash", "-c", command, "ql-before", os.environ["file_task_before"],
+             temp_file, task_before, file_name],
+            encoding="utf-8",
+        )
         output = res.split(split_str)[0]
 
         try:
-            with open(temp_file, 'r') as f:
-                env_json = json.loads(f.read())
+            with open(temp_file, 'rb') as f:
+                data = f.read()
+            # fsdecode retains undecodable Unix environment bytes, as os.environ does.
+            env_json = (dict((os.fsdecode(key), os.fsdecode(value))
+                            for key, _, value in (entry.partition(b'=') for entry in data.split(b'\0') if entry))
+                        if b'\0' in data else json.loads(data))
 
             for key, value in env_json.items():
                 os.environ[key] = value
@@ -141,3 +140,28 @@ try:
     builtins.QLAPI = QLAPI
 except Exception as error:
     print(f"run builtin code error: {error}\n")
+
+
+# A line event in the entry module occurs after interpreter startup, imports
+# performed by this preload, and the configured before hook.
+def observe_script_start(target, marker):
+    if sys.gettrace() is not None:
+        return
+    def first_line(frame, event, arg):
+        if event == 'line':
+            import time
+            try:
+                with open(marker, 'x') as receipt:
+                    receipt.write(str(time.time_ns() // 1000000))
+            except OSError:
+                pass
+            sys.settrace(None)
+        return first_line
+    def enter(frame, event, arg):
+        if event == 'call' and frame.f_code.co_name == '<module>' and os.path.realpath(frame.f_code.co_filename) == target:
+            return first_line
+        return None
+    sys.settrace(enter)
+
+if os.getenv('QL_SCRIPT_ENTRY') and os.getenv('QL_SCRIPT_START_FILE'):
+    observe_script_start(os.environ['QL_SCRIPT_ENTRY'], os.environ['QL_SCRIPT_START_FILE'])

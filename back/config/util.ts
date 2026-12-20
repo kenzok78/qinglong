@@ -1,3 +1,9 @@
+import { cronOperand } from '../cron/execution/cronOperand';
+import {
+  finishStoppedTree,
+  isProcessDescendant,
+  systemOwner,
+} from '../cron/execution/cronProcess';
 import * as fs from 'fs/promises';
 import { statSync } from 'fs';
 import * as path from 'path';
@@ -6,9 +12,9 @@ import psTreeFun from 'ps-tree';
 import { promisify } from 'util';
 import { load } from 'js-yaml';
 import config from './index';
-import { PYTHON_INSTALL_DIR, PYTHON_VENV_DIR, TASK_COMMAND } from './const';
+import { PYTHON_INSTALL_DIR, PYTHON_VENV_DIR } from './const';
 import Logger from '../loaders/logger';
-import { writeFileWithLock } from '../shared/utils';
+import { fileExist, writeFileWithLock } from '../shared/utils';
 import { DependenceTypes } from '../data/dependence';
 import { FormData } from 'undici';
 import os from 'os';
@@ -134,14 +140,7 @@ export function getPlatform(userAgent: string): 'mobile' | 'desktop' {
   return platform as 'mobile' | 'desktop';
 }
 
-export async function fileExist(file: any) {
-  try {
-    await fs.access(file);
-    return true;
-  } catch (error) {
-    return false;
-  }
-}
+export { fileExist } from '../shared/utils';
 
 export async function createFile(file: string, data: string = '') {
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -496,13 +495,24 @@ export function psTree(pid: number): Promise<number[]> {
   });
 }
 
-export async function killTask(pid: number, waitForExit = false) {
+export async function killTask(
+  pid: number,
+  waitForExit = false,
+  verifyOwner?: () => void,
+  withStopRequest?: (
+    signalTree: () => Error | void,
+    targets: string[],
+  ) => Promise<void | { targets: string[]; signalledAt: number | null }>,
+) {
   const descendants = await psTree(pid);
+  verifyOwner?.();
   const signal = (target: number, sig: NodeJS.Signals) => {
     try {
       process.kill(target, sig);
+      return true;
     } catch (error: any) {
       if (error.code !== 'ESRCH') throw error;
+      return false;
     }
   };
   if (!waitForExit) {
@@ -515,8 +525,61 @@ export async function killTask(pid: number, waitForExit = false) {
     return;
   }
   const pids = [...descendants.reverse(), pid];
-  for (const target of pids) signal(target, 'SIGTERM');
+  const births = new Map<number, string>();
+  if (verifyOwner) {
+    for (const target of pids) {
+      try {
+        const birth = systemOwner(target);
+        if (target === pid || isProcessDescendant(target, pid))
+          births.set(target, birth);
+      } catch (error) {
+        if (
+          !['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code!)
+        )
+          throw error;
+      }
+    }
+    verifyOwner();
+  }
+  const sameProcess = (target: number) => {
+    if (!verifyOwner) return true;
+    if (!births.has(target)) return false;
+    try {
+      return births.get(target) === systemOwner(target);
+    } catch (error) {
+      if (['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code!))
+        return false;
+      throw error;
+    }
+  };
+  const signalTree = () => {
+    verifyOwner?.();
+    // The root owns the command's result. An ESRCH here must roll back the
+    // stop claim even if a descendant is still draining the output pipe.
+    if (verifyOwner && (!sameProcess(pid) || !signal(pid, 'SIGTERM'))) {
+      throw Object.assign(new Error('Command already exited'), {
+        code: 'ESRCH',
+      });
+    }
+    let deliveryError: Error | undefined;
+    for (const target of pids) {
+      if (verifyOwner && target === pid) continue;
+      try {
+        if (sameProcess(target)) signal(target, 'SIGTERM');
+      } catch (error) {
+        if (!withStopRequest || !verifyOwner) throw error;
+        // Root TERM succeeded. Commit that fact even if a child needs a retry.
+        deliveryError ??= error as Error;
+      }
+    }
+    return deliveryError;
+  };
+  if (withStopRequest) {
+    const claim = await withStopRequest(signalTree, [...births.values()]);
+    if (claim) return finishStoppedTree(claim.targets, claim.signalledAt);
+  } else signalTree();
   const alive = async (target: number) => {
+    if (!sameProcess(target)) return false;
     try {
       process.kill(target, 0);
     } catch (error: any) {
@@ -555,7 +618,9 @@ export async function killTask(pid: number, waitForExit = false) {
   };
   let remaining = await wait();
   if (!remaining.length) return;
-  for (const target of remaining) signal(target, 'SIGKILL');
+  for (const target of remaining) {
+    if (sameProcess(target)) signal(target, 'SIGKILL');
+  }
   remaining = await wait();
   if (remaining.length)
     throw new Error(`Task processes did not exit: ${remaining.join(', ')}`);
@@ -612,17 +677,7 @@ export async function getUniqPath(
     suffix = `_${id}`;
   }
 
-  let items = command.split(/ +/);
-
-  const maxTimeCommandIndex = items.findIndex((x) => x === '-m');
-  if (maxTimeCommandIndex !== -1) {
-    items = items.slice(maxTimeCommandIndex + 2);
-  }
-
-  let str = items[0];
-  if (items[0] === TASK_COMMAND) {
-    str = items[1];
-  }
+  let str = cronOperand(command) || 'task';
 
   const dotIndex = str.lastIndexOf('.');
 
@@ -642,7 +697,10 @@ export async function getUniqPath(
     str = `${tempStr}_${str.slice(slashIndex + 1)}`;
   }
 
-  return `${str}${suffix}`;
+  const base = str
+    .replace(/[^a-zA-Z0-9_\u4e00-\u9fa5.-]+/g, '_')
+    .slice(0, 100 - suffix.length);
+  return `${base && !/^\.+$/.test(base) ? base : 'task'}${suffix}`;
 }
 
 export function safeJSONParse(value?: string) {
@@ -817,7 +875,22 @@ export function getInstallCommand(type: DependenceTypes, name: string): string {
 export function getUninstallCommand(
   type: DependenceTypes,
   name: string,
+  linuxOsType?: 'Debian' | 'Ubuntu' | 'Alpine',
 ): string {
+  if (type === DependenceTypes.nodejs) {
+    // pnpm remove expects the installed name, not an install specifier. Start
+    // after the first character so a scoped name keeps its leading '@'.
+    const specifier = name.trim();
+    const versionIndex = specifier.indexOf('@', 1);
+    const packageName =
+      versionIndex === -1 ? specifier : specifier.slice(0, versionIndex);
+    // Keep ordinary names identical to the process argv used by cancel's PID
+    // lookup, while passing unusual input literally to the shell.
+    const argument = /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-]+$/i.test(packageName)
+      ? packageName
+      : shellQuote(packageName);
+    return `pnpm remove -g -- ${argument}`;
+  }
   if (type === DependenceTypes.python3) {
     name = name.trim();
     if (isRequirementsFile(name)) {
@@ -855,12 +928,19 @@ export function getUninstallCommand(
       PYTHON_VENV_DIR ? '' : ' --root-user-action=ignore'
     } -y -- ${shellQuote(packageName)}`;
   }
-  const baseCommands = {
-    [DependenceTypes.nodejs]: 'pnpm remove -g',
-    [DependenceTypes.linux]:
-      getOsTypeSync() === 'Alpine' ? 'apk del' : maybeSudo('apt-get remove -y'),
-  };
-  return `${baseCommands[type]} ${name.trim()}`;
+  if ((linuxOsType || getOsTypeSync()) === 'Alpine') {
+    // apk del accepts package names, not the version constraints or repository
+    // tags accepted by apk add. Keep apt's version/architecture selectors intact.
+    const packageName = name
+      .trim()
+      .split(/[<>=~@]/, 1)[0]
+      .trim();
+    const argument = /^[a-z0-9][a-z0-9+_.-]*$/i.test(packageName)
+      ? packageName
+      : shellQuote(packageName);
+    return `apk del -- ${argument}`;
+  }
+  return `${maybeSudo('apt-get remove -y')} ${name.trim()}`;
 }
 
 export function isDemoEnv() {

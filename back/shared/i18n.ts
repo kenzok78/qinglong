@@ -1,6 +1,9 @@
 const messages: Record<string, Record<string, string>> = {
   zh: {},
   en: {
+    '系统定时规则安装失败，旧规则可能仍在运行，正在重试':
+      'System crontab installation failed. The previous rules may still run. Retrying.',
+    Cron表达式格式有误: 'Invalid cron expression',
     '升级任务启动失败，请检查日志后重试':
       'Failed to start the update. Check the logs and try again.',
     '[schedule][停止已运行任务] 任务ID: %s, PID: %s':
@@ -23,6 +26,7 @@ const messages: Record<string, Record<string, string>> = {
     '代理层数不能超过 20': 'Proxy hop count cannot exceed 20',
     '环境变量 QL_TRUST_PROXY 已生效，系统设置不可覆盖':
       'QL_TRUST_PROXY is active and cannot be overridden by system settings',
+    环境变量名称不可使用: 'Environment variable name is reserved or invalid',
     系统配置不存在: 'System configuration does not exist',
     '历史版本仅支持不超过 1 MiB 的 UTF-8 文本脚本':
       'Version history only supports UTF-8 text scripts up to 1 MiB',
@@ -137,6 +141,7 @@ const messages: Record<string, Record<string, string>> = {
     验证失败: 'Verification failed',
     实例不存在或已停止: 'Instance does not exist or stopped',
     实例已停止: 'Instance stopped',
+    实例已结束: 'Instance already ended',
     确认停止实例: 'Confirm to stop instance',
     确认停止运行实例: 'Confirm to stop running instance',
     确认停止: 'Confirm to stop',
@@ -260,6 +265,9 @@ const messages: Record<string, Record<string, string>> = {
     '执行after命令...': 'Execute after command...',
     '## 执行结束... %s  耗时 %s 秒':
       '## Execution finished... %s  elapsed %s seconds',
+    '原调度未能恢复，正在重试':
+      'Could not restore the previous schedule. Retrying.',
+    '任务已修改，请刷新后重试': 'The task has changed. Refresh and try again.',
     '调度器注册失败，任务创建已回滚':
       'Scheduler registration failed, task creation rolled back',
     '调度器注册失败，任务更新已回滚':

@@ -12,7 +12,7 @@ import {
   StopOutlined,
   UploadOutlined,
 } from '@ant-design/icons';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { useOutletContext } from '@umijs/max';
 import {
   Button,
@@ -32,7 +32,6 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { DndProvider, useDrag, useDrop } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
 import intl from 'react-intl-universal';
-import { useVT } from 'virtualizedtableforantd4';
 import Copy from '../../components/copy';
 import EditNameModal from './editNameModal';
 import './index.less';
@@ -67,6 +66,56 @@ enum OperationPath {
 
 const type = 'DragableBodyRow';
 
+const DragableBodyRow = React.forwardRef<HTMLDivElement, any>(
+  (props, forwardedRef) => {
+    const { index, moveRow, className, style, ...restProps } = props;
+    const [{ isOver, dropClassName }, drop] = useDrop({
+      accept: type,
+      collect: (monitor) => {
+        const { index: dragIndex } = (monitor.getItem() as any) || {};
+        if (dragIndex === index) {
+          return {};
+        }
+        return {
+          isOver: monitor.isOver(),
+          dropClassName:
+            dragIndex < index ? ' drop-over-downward' : ' drop-over-upward',
+        };
+      },
+      drop: (item: any) => {
+        moveRow(item.index, index);
+      },
+    });
+    const [, drag] = useDrag({
+      type,
+      item: { index },
+      collect: (monitor) => ({
+        isDragging: monitor.isDragging(),
+      }),
+    });
+
+    const attach = useCallback(
+      (node: HTMLDivElement | null) => {
+        drop(drag(node));
+        if (typeof forwardedRef === 'function') forwardedRef(node);
+        else if (forwardedRef) forwardedRef.current = node;
+      },
+      [drag, drop, forwardedRef],
+    );
+
+    return (
+      <div
+        ref={attach}
+        className={`${className}${isOver ? dropClassName : ''}`}
+        style={{ cursor: 'move', ...style }}
+        {...restProps}
+      />
+    );
+  },
+);
+
+const virtualRows = { body: { row: DragableBodyRow } };
+
 const Env = () => {
   const { headerStyle, isPhone, theme } = useOutletContext<SharedContext>();
   const columns: any = [
@@ -81,6 +130,7 @@ const Env = () => {
       title: intl.get('名称'),
       dataIndex: 'name',
       key: 'name',
+      width: 192,
       sorter: (a: any, b: any) => a.name.localeCompare(b.name),
       render: (text: string, record: any) => {
         return (
@@ -97,7 +147,6 @@ const Env = () => {
       title: intl.get('值'),
       dataIndex: 'value',
       key: 'value',
-      width: '35%',
       render: (text: string, record: any) => {
         return (
           <div style={{ display: 'flex', alignItems: 'center' }}>
@@ -113,6 +162,7 @@ const Env = () => {
       title: intl.get('备注'),
       dataIndex: 'remarks',
       key: 'remarks',
+      width: 144,
       render: (text: string, record: any) => {
         return (
           <Tooltip title={text} placement="topLeft">
@@ -125,6 +175,7 @@ const Env = () => {
       title: intl.get('标签'),
       dataIndex: 'labels',
       key: 'labels',
+      width: 120,
       render: (labels: string[] | null) => {
         const envLabels = Array.isArray(labels) ? labels : [];
         return (
@@ -174,7 +225,7 @@ const Env = () => {
       title: intl.get('状态'),
       key: 'status',
       dataIndex: 'status',
-      width: 100,
+      width: 170,
       filters: [
         {
           text: intl.get('已启用'),
@@ -192,6 +243,13 @@ const Env = () => {
             <Tag color={StatusColor[record.status]} style={{ marginRight: 0 }}>
               {intl.get(Status[record.status])}
             </Tag>
+            {record.securityBlocked && (
+              <Tooltip title={intl.get('名称受限，未注入任务')}>
+                <Tag color="warning" style={{ marginRight: 0 }}>
+                  {intl.get('名称受限')}
+                </Tag>
+              </Tooltip>
+            )}
           </Space>
         );
       },
@@ -199,9 +257,12 @@ const Env = () => {
     {
       title: intl.get('操作'),
       key: 'action',
+      fixed: isPhone ? undefined : 'end',
       width: 160,
       render: (text: string, record: any, index: number) => {
         const isPc = !isPhone;
+        const isBlockedEnable =
+          record.status === Status.已禁用 && record.securityBlocked;
         return (
           <Space size="middle">
             <Tooltip title={isPc ? intl.get('编辑') : ''}>
@@ -212,7 +273,9 @@ const Env = () => {
             <Tooltip
               title={
                 isPc
-                  ? record.status === Status.已禁用
+                  ? isBlockedEnable
+                    ? intl.get('请先修改环境变量名称')
+                    : record.status === Status.已禁用
                     ? intl.get('启用')
                     : intl.get('禁用')
                   : ''
@@ -278,6 +341,10 @@ const Env = () => {
   };
 
   const enabledOrDisabledEnv = (record: any, index: number) => {
+    if (record.status === Status.已禁用 && record.securityBlocked) {
+      message.error(intl.get('请先修改环境变量名称'));
+      return;
+    }
     Modal.confirm({
       title: intl.get('确认操作', {
         operation:
@@ -285,7 +352,13 @@ const Env = () => {
       }),
       content: (
         <>
-          {intl.get('确认操作对象', { operation: record.status === Status.已禁用 ? intl.get('启用') : intl.get('禁用'), object: 'Env' })}{' '}
+          {intl.get('确认操作对象', {
+            operation:
+              record.status === Status.已禁用
+                ? intl.get('启用')
+                : intl.get('禁用'),
+            object: 'Env',
+          })}{' '}
           <Paragraph
             style={{ wordBreak: 'break-all', display: 'inline' }}
             ellipsis={{ rows: 6, expandable: true }}
@@ -346,7 +419,11 @@ const Env = () => {
       }),
       content: (
         <>
-          {intl.get('确认操作对象', { operation: record.isPinned === 1 ? intl.get('取消置顶') : intl.get('置顶'), object: 'Env' })}{' '}
+          {intl.get('确认操作对象', {
+            operation:
+              record.isPinned === 1 ? intl.get('取消置顶') : intl.get('置顶'),
+            object: 'Env',
+          })}{' '}
           <Paragraph
             style={{ wordBreak: 'break-all', display: 'inline' }}
             ellipsis={{ rows: 6, expandable: true }}
@@ -431,62 +508,6 @@ const Env = () => {
     }
   };
 
-  const [vt, setVT] = useVT(
-    () => ({ scroll: { y: tableScrollHeight } }),
-    [tableScrollHeight],
-  );
-
-  const DragableBodyRow = React.forwardRef((props: any, ref) => {
-    const { index, moveRow, className, style, ...restProps } = props;
-    const [{ isOver, dropClassName }, drop] = useDrop({
-      accept: type,
-      collect: (monitor) => {
-        const { index: dragIndex } = (monitor.getItem() as any) || {};
-        if (dragIndex === index) {
-          return {};
-        }
-        return {
-          isOver: monitor.isOver(),
-          dropClassName:
-            dragIndex < index ? ' drop-over-downward' : ' drop-over-upward',
-        };
-      },
-      drop: (item: any) => {
-        moveRow(item.index, index);
-      },
-    });
-    const [, drag] = useDrag({
-      type,
-      item: { index },
-      collect: (monitor) => ({
-        isDragging: monitor.isDragging(),
-      }),
-    });
-
-    useEffect(() => {
-      drop(drag(ref));
-    }, [ref]);
-
-    return (
-      <tr
-        ref={ref}
-        className={`${className}${isOver ? dropClassName : ''}`}
-        style={{ cursor: 'move', ...style }}
-        {...restProps}
-      />
-    );
-  });
-
-  useEffect(
-    () =>
-      setVT({
-        body: {
-          row: DragableBodyRow,
-        },
-      }),
-    [],
-  );
-
   const moveRow = useCallback(
     (dragIndex: number, hoverIndex: number) => {
       if (dragIndex === hoverIndex) {
@@ -515,6 +536,8 @@ const Env = () => {
   };
 
   const rowSelection = {
+    fixed: true,
+    columnWidth: 40,
     selectedRowKeys: selectedRowIds,
     onChange: onSelectChange,
   };
@@ -538,13 +561,25 @@ const Env = () => {
   };
 
   const operateEnvs = (operationStatus: number) => {
+    if (
+      operationStatus === 0 &&
+      value.some(
+        (env) => selectedRowIds.includes(env.id) && env.securityBlocked,
+      )
+    ) {
+      message.error(intl.get('请先修改环境变量名称'));
+      return;
+    }
     Modal.confirm({
       title: intl.get('确认操作', {
         operation: intl.get(OperationName[operationStatus]),
       }),
       content: (
         <>
-          {intl.get('确认批量操作', { operation: intl.get(OperationName[operationStatus]), object: intl.get('环境变量') })}
+          {intl.get('确认批量操作', {
+            operation: intl.get(OperationName[operationStatus]),
+            object: intl.get('环境变量'),
+          })}
         </>
       ),
       onOk() {
@@ -718,8 +753,9 @@ const Env = () => {
             dataSource={value}
             rowKey="id"
             size="middle"
-            scroll={{ x: 1200, y: tableScrollHeight }}
-            components={vt}
+            scroll={{ x: 1320, y: Math.max(1, tableScrollHeight) }}
+            virtual
+            components={virtualRows}
             loading={loading}
             onRow={(record: any, index: number | undefined) => {
               return {
@@ -740,10 +776,7 @@ const Env = () => {
         />
       )}
       {isLabelModalVisible && (
-        <EnvLabelModal
-          handleCancel={handleLabelCancel}
-          ids={selectedRowIds}
-        />
+        <EnvLabelModal handleCancel={handleLabelCancel} ids={selectedRowIds} />
       )}
     </PageContainer>
   );

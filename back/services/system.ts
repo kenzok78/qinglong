@@ -36,9 +36,9 @@ import {
   NotifyStatus,
   NotifyLogInfo,
 } from '../data/system';
-import taskLimit from '../shared/pLimit';
+import taskLimit from '../cron/execution/cronLimit';
 import cronClient from '../schedule/client';
-import { withSchedulerMutation } from '../shared/schedulerMutationLock';
+import { withSchedulerMutation } from '../cron/scheduling/schedulerMutationLock';
 import NotificationService from './notify';
 import ScheduleService, { TaskCallbacks } from './schedule';
 import SockService from './sock';
@@ -57,6 +57,10 @@ export default class SystemService {
     private scheduleService: ScheduleService,
     private sockService: SockService,
   ) {}
+
+  public get cronConcurrency() {
+    return taskLimit.cronConcurrency;
+  }
 
   public async getSystemConfig() {
     const doc = await this.getDb({ type: AuthDataType.systemConfig });
@@ -579,13 +583,19 @@ export default class SystemService {
       }
     }
 
+    if (res.destroyed || res.writableEnded) return;
+
     const contentLength = selected.reduce((size, log) => size + log.length, 0);
     res.set({
       'Content-Length': contentLength,
       'X-QL-Log-Total': total,
       'X-QL-Log-Truncated': total > contentLength ? 'true' : 'false',
     });
+    let activeStream: fs.ReadStream | undefined;
+    // pipe() pauses on disconnect but leaves the source file descriptor open.
+    res.once('close', () => activeStream?.destroy());
     (function sendFiles(res, fileNames) {
+      if (res.destroyed || res.writableEnded) return;
       if (fileNames.length === 0) {
         res.end();
         return;
@@ -600,8 +610,15 @@ export default class SystemService {
             end: currentLog.start + currentLog.length - 1,
           },
         );
+        activeStream = currentFileStream;
         currentFileStream.on('end', () => {
           sendFiles(res, fileNames);
+        });
+        // A log rotated or removed after the directory listing makes the
+        // stream emit 'error'; without a listener that throws and exits the
+        // process. Abort this response instead.
+        currentFileStream.on('error', (error) => {
+          res.destroy(error);
         });
         currentFileStream.pipe(res, { end: false });
       }

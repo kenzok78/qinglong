@@ -28,7 +28,7 @@ import {
   PlayCircleOutlined,
 } from '@ant-design/icons';
 import config from '@/utils/config';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { request } from '@/utils/http';
 import SubscriptionModal from './modal';
 import { history, useOutletContext } from '@umijs/max';
@@ -121,7 +121,10 @@ const Subscription = () => {
       render: (text: string, record: any) => {
         if (record.schedule_type === 'interval') {
           const { type, value } = record.interval_schedule;
-          return intl.get('间隔定时规则', { value, unit: intl.get((IntervalSchedule as any)[type]) });
+          return intl.get('间隔定时规则', {
+            value,
+            unit: intl.get((IntervalSchedule as any)[type]),
+          });
         }
         return record.schedule;
       },
@@ -375,7 +378,11 @@ const Subscription = () => {
       }),
       content: (
         <>
-          {intl.get('确认操作对象', { operation: record.is_disabled === 1 ? intl.get('启用') : intl.get('禁用'), object: intl.get('定时订阅') })}{' '}
+          {intl.get('确认操作对象', {
+            operation:
+              record.is_disabled === 1 ? intl.get('启用') : intl.get('禁用'),
+            object: intl.get('定时订阅'),
+          })}{' '}
           <Text style={{ wordBreak: 'break-all' }} type="warning">
             {record.name}
           </Text>{' '}
@@ -557,27 +564,28 @@ const Subscription = () => {
         style: headerStyle,
       }}
     >
-      <Table
-        ref={tableRef}
-        columns={columns}
-        pagination={{
-          current: currentPage,
-          onChange: onPageChange,
-          pageSize: pageSize,
-          showSizeChanger: true,
-          simple: isPhone,
-          defaultPageSize: 20,
-          showTotal: (total: number, range: number[]) =>
-            intl.get('分页总数', { start: range[0], end: range[1], total }),
-          pageSizeOptions: [20, 100, 500, 1000] as any,
-        }}
-        dataSource={value}
-        rowKey="id"
-        size="middle"
-        scroll={{ x: 1000, y: tableScrollHeight }}
-        loading={loading}
-        rowClassName={getRowClassName}
-      />
+      <div ref={tableRef}>
+        <Table
+          columns={columns}
+          pagination={{
+            current: currentPage,
+            onChange: onPageChange,
+            pageSize: pageSize,
+            showSizeChanger: true,
+            simple: isPhone,
+            defaultPageSize: 20,
+            showTotal: (total: number, range: number[]) =>
+              intl.get('分页总数', { start: range[0], end: range[1], total }),
+            pageSizeOptions: [20, 100, 500, 1000] as any,
+          }}
+          dataSource={value}
+          rowKey="id"
+          size="middle"
+          scroll={{ x: 1000, y: tableScrollHeight }}
+          loading={loading}
+          rowClassName={getRowClassName}
+        />
+      </div>
       {isModalVisible && (
         <SubscriptionModal
           handleCancel={handleCancel}

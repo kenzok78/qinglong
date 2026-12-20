@@ -21,28 +21,56 @@ export default {
       value: 'crons',
     },
     {
+      name: intl.get('定时任务（只读）'),
+      value: 'crons:read',
+    },
+    {
       name: intl.get('环境变量'),
       value: 'envs',
+    },
+    {
+      name: intl.get('环境变量（只读）'),
+      value: 'envs:read',
     },
     {
       name: intl.get('订阅管理'),
       value: 'subscriptions',
     },
     {
+      name: intl.get('订阅管理（只读）'),
+      value: 'subscriptions:read',
+    },
+    {
       name: intl.get('配置文件'),
       value: 'configs',
+    },
+    {
+      name: intl.get('配置文件（只读）'),
+      value: 'configs:read',
     },
     {
       name: intl.get('脚本管理'),
       value: 'scripts',
     },
     {
+      name: intl.get('脚本（只读）'),
+      value: 'scripts:read',
+    },
+    {
       name: intl.get('日志管理'),
       value: 'logs',
     },
     {
+      name: intl.get('日志管理（只读）'),
+      value: 'logs:read',
+    },
+    {
       name: intl.get('依赖管理'),
       value: 'dependencies',
+    },
+    {
+      name: intl.get('依赖管理（只读）'),
+      value: 'dependencies:read',
     },
     {
       name: intl.get('系统信息'),
@@ -52,17 +80,29 @@ export default {
       name: intl.get('仪表盘'),
       value: 'dashboard',
     },
+    {
+      name: intl.get('仪表盘（只读）'),
+      value: 'dashboard:read',
+    },
   ],
   scopesMap: {
     crons: intl.get('定时任务'),
+    'crons:read': intl.get('定时任务（只读）'),
     envs: intl.get('环境变量'),
+    'envs:read': intl.get('环境变量（只读）'),
     subscriptions: intl.get('订阅管理'),
+    'subscriptions:read': intl.get('订阅管理（只读）'),
     configs: intl.get('配置文件'),
+    'configs:read': intl.get('配置文件（只读）'),
     scripts: intl.get('脚本管理'),
+    'scripts:read': intl.get('脚本（只读）'),
     logs: intl.get('日志管理'),
+    'logs:read': intl.get('日志管理（只读）'),
     dependencies: intl.get('依赖管理'),
+    'dependencies:read': intl.get('依赖管理（只读）'),
     system: intl.get('系统信息'),
     dashboard: intl.get('仪表盘'),
+    'dashboard:read': intl.get('仪表盘（只读）'),
   },
   notificationModes: [
     { value: 'gotify', label: 'Gotify' },
@@ -83,6 +123,7 @@ export default {
     { value: 'wxPusherSpt', label: intl.get('WxPusher(极简推送SPT-推荐)') },
     { value: 'openiLink', label: 'OpeniLink' },
     { value: 'wpush', label: 'WPUSH' },
+    { value: 'opush', label: 'Opush' },
     { value: 'chat', label: intl.get('群晖chat') },
     { value: 'email', label: intl.get('邮箱') },
     { value: 'lark', label: intl.get('飞书机器人') },
@@ -398,6 +439,29 @@ export default {
         tip: intl.get(
           '可选，Topic 广播编码；填写后按 Topic 推送，参考 https://wpush.cn/docs',
         ),
+      },
+    ],
+    opush: [
+      {
+        label: 'opushKey',
+        tip: intl.get(
+          'Opush 的推送 key 或完整推送地址，在 Opush App 或 https://app.opu.sh 获取，例如：https://opu.sh/XXXXXXXX',
+        ),
+        required: true,
+      },
+      {
+        label: 'opushGroup',
+        tip: intl.get('Opush 推送消息的分组，可选'),
+      },
+      {
+        label: 'opushLevel',
+        tip: intl.get(
+          'Opush 推送消息的级别：active、timeSensitive、passive、critical，默认 active',
+        ),
+      },
+      {
+        label: 'opushUrl',
+        tip: intl.get('Opush 推送消息的跳转 URL，可选'),
       },
     ],
     openiLink: [

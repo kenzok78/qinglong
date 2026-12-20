@@ -7,7 +7,7 @@ import {
   Loading3QuartersOutlined,
   CheckCircleOutlined,
 } from '@ant-design/icons';
-import { PageLoading } from '@ant-design/pro-layout';
+import { PageLoading } from '@ant-design/pro-components/layout';
 import Ansi from 'ansi-to-react';
 import WebSocketManager from '@/utils/websocket';
 import { Status } from './type';
@@ -98,10 +98,7 @@ const DependenceLogModal = ({
 
   const handleMessage = (payload: any) => {
     const { message, references, status } = payload;
-    if (
-      !references?.length ||
-      !references.includes(dependence.id)
-    ) return;
+    if (!references?.length || !references.includes(dependence.id)) return;
 
     if (typeof status === 'number') {
       setExecuting(status === Status.安装中 || status === Status.删除中);

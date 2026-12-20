@@ -11,8 +11,9 @@ import {
   Modal,
   Select,
   Checkbox,
+  Space,
+  Statistic,
 } from 'antd';
-import * as DarkReader from '@umijs/ssr-darkreader';
 import config from '@/utils/config';
 import { request } from '@/utils/http';
 import CheckUpdate from './checkUpdate';
@@ -20,7 +21,6 @@ import { SharedContext } from '@/layouts';
 import { saveAs } from 'file-saver';
 import './index.less';
 import { UploadOutlined } from '@ant-design/icons';
-import Countdown from 'antd/lib/statistic/Countdown';
 import useProgress from './progress';
 import pick from 'lodash/pick';
 import { disableBody } from '@/utils';
@@ -65,6 +65,7 @@ const Other = ({
     runningInstanceRetentionDays?: number | null;
     cronStatRetentionDays?: number | null;
   }>();
+  const [limits, setLimits] = useState<{ concurrency: number; cpus: number }>();
   const [form] = Form.useForm();
   const [exportLoading, setExportLoading] = useState(false);
   const showUploadProgress = useProgress(intl.get('上传'));
@@ -77,26 +78,8 @@ const Other = ({
   );
   const [compactDatabase, setCompactDatabase] = useState(false);
 
-  const {
-    enable: enableDarkMode,
-    disable: disableDarkMode,
-    exportGeneratedCSS: collectCSS,
-    setFetchMethod,
-    auto: followSystemColorScheme,
-  } = DarkReader || {};
-
   const themeChange = (e: any) => {
-    const _theme = e.target.value;
     localStorage.setItem('qinglong_dark_theme', e.target.value);
-    setFetchMethod(fetch);
-
-    if (_theme === 'dark') {
-      enableDarkMode({});
-    } else if (_theme === 'light') {
-      disableDarkMode();
-    } else {
-      followSystemColorScheme({});
-    }
     reloadTheme();
   };
 
@@ -112,11 +95,21 @@ const Other = ({
   };
 
   const getSystemConfig = () => {
+    const beforeRequest = new Map(Object.entries(systemConfig || {}));
     request
       .get(`${config.apiPrefix}system/config`)
       .then(({ code, data }) => {
         if (code === 200 && data.info) {
-          setSystemConfig(data.info);
+          setSystemConfig((current) => {
+            const edited = Object.entries(current || {}).filter(
+              ([key, value]) => value !== beforeRequest.get(key),
+            );
+            return { ...data.info, ...Object.fromEntries(edited) };
+          });
+          setLimits({
+            concurrency: data.effectiveCronConcurrency,
+            cpus: data.availableCpus,
+          });
         }
       })
       .catch((error: any) => {
@@ -133,6 +126,7 @@ const Other = ({
       .then(({ code, data }) => {
         if (code === 200) {
           message.success(intl.get('更新成功'));
+          if (path === 'cron-concurrency') getSystemConfig();
           if (path === 'panel-title') {
             reloadSystemConfig();
           }
@@ -194,6 +188,9 @@ const Other = ({
             <div>
               <p>
                 {intl.get('将删除历史运行实例')}: {data.runningInstances}
+              </p>
+              <p>
+                {intl.get('将删除触发记录')}: {data.triggers}
               </p>
               <p>
                 {intl.get('将删除任务统计')}: {data.cronStats}
@@ -279,7 +276,8 @@ const Other = ({
               content: (
                 <span>
                   {intl.get('系统将在')}
-                  <Countdown
+                  <Statistic.Timer
+                    type="countdown"
                     className="inline-countdown"
                     format="ss"
                     value={Date.now() + 1000 * 30}
@@ -341,10 +339,9 @@ const Other = ({
         </Form.Item>
         <Form.Item
           label={intl.get('面板标题')}
-          name="panelTitle"
           tooltip={intl.get('自定义面板的站点标题，留空使用默认值“青龙”')}
         >
-          <Input.Group compact>
+          <Space.Compact>
             <Input
               style={{ width: 180 }}
               maxLength={100}
@@ -366,17 +363,15 @@ const Other = ({
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
         <Form.Item
           label={intl.get('日志删除频率')}
-          name="frequency"
           tooltip={intl.get('每x天自动删除x天以前的日志')}
         >
-          <Input.Group compact>
+          <Space.Compact>
+            <Space.Addon>{intl.get('每')}</Space.Addon>
             <InputNumber
-              addonBefore={intl.get('每')}
-              addonAfter={intl.get('天')}
               style={{ width: 180 }}
               placeholder={intl.get('未启用')}
               min={0}
@@ -385,6 +380,7 @@ const Other = ({
                 setSystemConfig({ ...systemConfig, logRemoveFrequency: value });
               }}
             />
+            <Space.Addon>{intl.get('天')}</Space.Addon>
             <Button
               type="primary"
               onClick={() => {
@@ -394,41 +390,45 @@ const Other = ({
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
         <Form.Item
           label={intl.get('历史数据保留与手动清理')}
           tooltip={intl.get('保留天数为0时禁用对应清理，预览不会删除数据')}
         >
           <div style={{ marginBottom: 8 }}>
-            <InputNumber
-              addonBefore={intl.get('运行实例')}
-              addonAfter={intl.get('天')}
-              min={0}
-              max={3650}
-              value={systemConfig?.runningInstanceRetentionDays || 0}
-              onChange={(value) => {
-                setSystemConfig({
-                  ...systemConfig,
-                  runningInstanceRetentionDays: value,
-                });
-              }}
-            />
+            <Space.Compact>
+              <Space.Addon>{intl.get('运行实例')}</Space.Addon>
+              <InputNumber
+                min={0}
+                max={3650}
+                value={systemConfig?.runningInstanceRetentionDays || 0}
+                onChange={(value) => {
+                  setSystemConfig({
+                    ...systemConfig,
+                    runningInstanceRetentionDays: value,
+                  });
+                }}
+              />
+              <Space.Addon>{intl.get('天')}</Space.Addon>
+            </Space.Compact>
           </div>
           <div style={{ marginBottom: 8 }}>
-            <InputNumber
-              addonBefore={intl.get('任务统计')}
-              addonAfter={intl.get('天')}
-              min={0}
-              max={3650}
-              value={systemConfig?.cronStatRetentionDays || 0}
-              onChange={(value) => {
-                setSystemConfig({
-                  ...systemConfig,
-                  cronStatRetentionDays: value,
-                });
-              }}
-            />
+            <Space.Compact>
+              <Space.Addon>{intl.get('任务统计')}</Space.Addon>
+              <InputNumber
+                min={0}
+                max={3650}
+                value={systemConfig?.cronStatRetentionDays || 0}
+                onChange={(value) => {
+                  setSystemConfig({
+                    ...systemConfig,
+                    cronStatRetentionDays: value,
+                  });
+                }}
+              />
+              <Space.Addon>{intl.get('天')}</Space.Addon>
+            </Space.Compact>
           </div>
           <div style={{ marginBottom: 8 }}>
             <Checkbox.Group
@@ -459,13 +459,24 @@ const Other = ({
             {intl.get('预览清理')}
           </Button>
         </Form.Item>
-        <Form.Item label={intl.get('定时任务并发数')} name="frequency">
-          <Input.Group compact>
+        <Form.Item
+          label={intl.get('定时任务并发数')}
+          extra={
+            limits &&
+            intl.get(
+              '定时和手动任务各有一条队列，每条最多同时运行 {slots} 个实例。当前可用 CPU 核数为 {cpus}。',
+              { slots: limits.concurrency, cpus: limits.cpus },
+            )
+          }
+        >
+          <Space.Compact>
             <InputNumber
               style={{ width: 180 }}
-              min={4}
-              value={systemConfig?.cronConcurrency}
-              placeholder={intl.get('默认为 CPU 个数')}
+              min={1}
+              precision={0}
+              max={2147483647}
+              value={systemConfig?.cronConcurrency || null}
+              placeholder={intl.get('自动设置')}
               onChange={(value) => {
                 setSystemConfig({ ...systemConfig, cronConcurrency: value });
               }}
@@ -479,10 +490,10 @@ const Other = ({
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
-        <Form.Item label={intl.get('时区')} name="timezone">
-          <Input.Group compact>
+        <Form.Item label={intl.get('时区')}>
+          <Space.Compact>
             <Select
               value={systemConfig?.timezone}
               style={{ width: 180 }}
@@ -507,24 +518,26 @@ const Other = ({
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
-        <Form.Item 
-          label={intl.get('全局SSH私钥')} 
-          name="globalSshKey"
+        <Form.Item
+          label={intl.get('全局SSH私钥')}
           tooltip={intl.get('用于访问所有私有仓库的全局SSH私钥')}
         >
-          <Input.Group compact>
+          <div>
             <Input.TextArea
               value={systemConfig?.globalSshKey || ''}
               style={{ width: 264 }}
               autoSize={{ minRows: 3, maxRows: 8 }}
               placeholder={intl.get('请输入完整的SSH私钥内容')}
               onChange={(e) => {
-                setSystemConfig({ ...systemConfig, globalSshKey: e.target.value });
+                setSystemConfig({
+                  ...systemConfig,
+                  globalSshKey: e.target.value,
+                });
               }}
             />
-          </Input.Group>
+          </div>
           <Button
             type="primary"
             onClick={() => {
@@ -535,7 +548,7 @@ const Other = ({
             {intl.get('确认')}
           </Button>
         </Form.Item>
-        <Form.Item label={intl.get('语言')} name="lang">
+        <Form.Item label={intl.get('语言')}>
           <Select
             defaultValue={localStorage.getItem('lang') || ''}
             style={{ width: 264 }}
@@ -547,7 +560,7 @@ const Other = ({
             ]}
           />
         </Form.Item>
-        <Form.Item label={intl.get('数据备份还原')} name="frequency">
+        <Form.Item label={intl.get('数据备份还原')}>
           <Button
             type="primary"
             onClick={() => {
@@ -587,7 +600,7 @@ const Other = ({
             </Button>
           </Upload>
         </Form.Item>
-        <Form.Item label={intl.get('检查更新')} name="update">
+        <Form.Item label={intl.get('检查更新')}>
           <CheckUpdate systemInfo={systemInfo} />
         </Form.Item>
       </Form>

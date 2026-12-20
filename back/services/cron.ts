@@ -1,98 +1,125 @@
-import { randomUUID } from 'crypto';
-import { getInvalidCronSchedules, isValidCronSchedule } from '../shared/cronSchedule';
+import { CronExecution } from '../cron/execution/cronExecution';
+import {
+  isNodeCron,
+  schedulerMode,
+  shouldUseCronClient,
+  isOnceSchedule,
+  isBootSchedule,
+  isSpecialSchedule,
+  makeCommand,
+  nodeCron,
+} from '../cron/scheduling/cronScheduling';
+import { SystemCronAdapter } from '../cron/scheduling/systemCron';
+import { cronOperand } from '../cron/execution/cronOperand';
+import { PendingCronInstall } from '../shared/errors';
+import { TriggerHistory } from '../cron/history';
+import {
+  getInvalidCronSchedules,
+  isValidCronSchedule,
+} from '../cron/scheduling/cronSchedule';
 import {
   withSchedulerMutation,
   schedulerRegistrationError,
-} from '../shared/schedulerMutationLock';
+} from '../cron/scheduling/schedulerMutationLock';
 import { Service, Inject } from 'typedi';
 import winston from 'winston';
 import config from '../config';
 import { resolveLogPath } from '../shared/logPath';
 import { Crontab, CrontabModel, CrontabStatus } from '../data/cron';
-import {
-  RunningInstanceModel,
-  InstanceStatus,
-} from '../data/runningInstance';
-import { exec, execSync } from 'child_process';
+import { exec } from 'child_process';
 import fs from 'fs/promises';
 import {
   getFileContentByName,
-  fileExist,
-  killTask,
   getUniqPath,
   safeJSONParse,
   isDemoEnv,
 } from '../config/util';
-import { Op, where, col as colFn, FindOptions, fn, Order } from 'sequelize';
+import {
+  Op,
+  where,
+  col as colFn,
+  literal,
+  FindOptions,
+  fn,
+  Order,
+} from 'sequelize';
 import path from 'path';
-import { TASK_PREFIX, QL_PREFIX } from '../config/const';
 import cronClient from '../schedule/client';
-import taskLimit from '../shared/pLimit';
-import { spawn } from 'cross-spawn';
 import dayjs from 'dayjs';
 import pickBy from 'lodash/pickBy';
-import omit from 'lodash/omit';
 import { writeFileWithLock } from '../shared/utils';
 import { t } from '../shared/i18n';
-import { ScheduleType } from '../interface/schedule';
-import { logStreamManager } from '../shared/logStreamManager';
-import { observeChildProcess, asError } from '../shared/childProcess';
+import { asError } from '../shared/childProcess';
 import { isEmpty } from 'lodash';
-import { LogReadOptions, readLogChunk } from '../shared/logReader';
-import { resolveFileAccess } from '../shared/fileAccess';
+import {
+  CronLogReader,
+  CronLogOptions,
+  CronLogResult,
+} from '../cron/queries/cronLog';
+import { visibleStatus, visibleAttributes } from '../cron/queries/cronViews';
+
+function statusFilter(
+  values: CrontabStatus[],
+  exclude: boolean,
+  forDisplay: boolean,
+) {
+  const column = forDisplay ? visibleStatus : colFn('status');
+  const disabled = values.includes(CrontabStatus.disabled);
+  if (exclude) {
+    return {
+      [Op.and]: [
+        {
+          [Op.or]: [
+            where(column, { [Op.notIn]: values }),
+            where(column, { [Op.is]: null }),
+          ],
+        },
+        ...(disabled ? [{ isDisabled: { [Op.ne]: 1 } }] : []),
+      ],
+    };
+  }
+  const matches = where(column, { [Op.in]: values });
+  return disabled
+    ? { [Op.or]: [matches, { isDisabled: 1 }] }
+    : { [Op.and]: [matches, { isDisabled: 0 }] };
+}
 
 @Service()
 export default class CronService {
-  constructor(@Inject('logger') private logger: winston.Logger) { }
+  constructor(@Inject('logger') private logger: winston.Logger) {}
+
+  // One coordinator per service preserves in-flight stop deduplication. Late-bound
+  // callbacks keep existing service overrides and execution entry points intact.
+  private readonly execution: CronExecution = new CronExecution(this.logger, {
+    getDb: (query) => this.getDb(query),
+    makeCommand: (tab, realTime) => this.makeCommand(tab, realTime),
+    runSingle: (...args) => this.runSingle(...args),
+    stopInstance: (cronId, instanceId) => this.stopInstance(cronId, instanceId),
+    stop: (ids, requestId) => this.stop(ids, requestId),
+  });
 
   private isNodeCron(cron: Crontab) {
-    const { schedule, extra_schedules } = cron;
-    const fields = schedule?.trim().split(/\s+/) || [];
-    // System crontab only receives portable numeric five-field expressions.
-    // Extended syntax, macros and legacy shorthand use the Node scheduler.
-    return (
-      fields.length !== 5 ||
-      /[^\d\s*,/\-]/.test(schedule || '') ||
-      Boolean(extra_schedules?.length) ||
-      // BusyBox treats N/step as a single value and doesn't support Sunday=7.
-      fields.some((field) => field.split(',').some((part) => /^\d+\//.test(part))) ||
-      fields[4].includes('7') ||
-      // BusyBox steps DOM from zero; its full-range day/week wildcard
-      // handling also differs from the legacy Node parser's OR semantics.
-      fields[2].includes('/') ||
-      (fields[2] !== '*' && fields[4] !== '*')
-    );
+    return isNodeCron(cron);
   }
 
   private get schedulerMode(): 'system' | 'node' {
-    const env = process.env.QL_SCHEDULER;
-    if (env === 'system') return 'system';
-    if (env === 'node') return 'node';
-    try {
-      execSync('which crond', { stdio: 'ignore' });
-      return 'system';
-    } catch {
-      return 'node';
-    }
+    return schedulerMode();
   }
 
   private shouldUseCronClient(cron: Crontab): boolean {
-    if (this.schedulerMode === 'node') {
-      return !this.isSpecialSchedule(cron.schedule);
-    }
-    return this.isNodeCron(cron) && !this.isSpecialSchedule(cron.schedule);
+    return shouldUseCronClient(cron, this.schedulerMode);
   }
 
   private isOnceSchedule(schedule?: string) {
-    return schedule?.startsWith(ScheduleType.ONCE);
+    return isOnceSchedule(schedule);
   }
 
   private isBootSchedule(schedule?: string) {
-    return schedule?.startsWith(ScheduleType.BOOT);
+    return isBootSchedule(schedule);
   }
 
   private isSpecialSchedule(schedule?: string) {
-    return this.isOnceSchedule(schedule) || this.isBootSchedule(schedule);
+    return isSpecialSchedule(schedule);
   }
 
   private async getLogName(cron: Crontab) {
@@ -100,24 +127,18 @@ export default class CronService {
     if (log_name === '/dev/null') {
       return log_name;
     }
-    let uniqPath = await getUniqPath(command, `${id}`);
-    if (log_name) {
-      const normalizedLogName = log_name.startsWith('/')
-        ? log_name
-        : path.join(config.logPath, log_name);
-      if (normalizedLogName.startsWith(config.logPath)) {
-        uniqPath = log_name;
-      }
-    }
-    const logDirPath = path.resolve(config.logPath, `${uniqPath}`);
+    const candidate = log_name || (await getUniqPath(command, `${id}`));
+    const logDirPath = resolveLogPath(config.logPath, candidate);
     await fs.mkdir(logDirPath, { recursive: true });
-    return uniqPath;
+    // Shell joins the returned value to dir_log. Normalize old absolute names once.
+    return path.relative(config.logPath, logDirPath);
   }
 
   public async create(payload: Crontab): Promise<Crontab> {
     return withSchedulerMutation(async () => {
       const tab = new Crontab(payload);
       tab.saved = false;
+      tab.recovery_from = Date.now();
       tab.log_name = await this.getLogName(tab);
       const doc = await this.insert(tab);
 
@@ -127,15 +148,7 @@ export default class CronService {
 
       if (this.shouldUseCronClient(doc)) {
         try {
-          await cronClient.addCron([
-            {
-              name: doc.name || '',
-              id: String(doc.id),
-              schedule: doc.schedule!,
-              command: this.makeCommand(doc),
-              extra_schedules: doc.extra_schedules || [],
-            },
-          ]);
+          await cronClient.addCron([nodeCron(doc, this.makeCommand(doc))]);
         } catch (error: any) {
           // gRPC 注册失败时回滚 DB 记录，避免产生"僵尸任务"
           // （DB 和 crontab.list 有记录但调度器永远不会执行）
@@ -145,13 +158,23 @@ export default class CronService {
             error?.message || error,
           );
           throw schedulerRegistrationError(
-            `${t('调度器注册失败，任务创建已回滚')}: ${(error as any)?.details || error?.message}`,
+            `${t('调度器注册失败，任务创建已回滚')}: ${
+              (error as any)?.details || error?.message
+            }`,
             error,
           );
         }
       }
 
-      await this.setCrontab();
+      try {
+        await this.setCrontab(undefined, [doc.id!]);
+      } catch (error) {
+        if ((error as { status?: number }).status === 503) {
+          throw new PendingCronInstall(doc.id!, asError(error).message);
+        }
+        throw error;
+      }
+      doc.saved = true;
       return doc;
     });
   }
@@ -165,68 +188,120 @@ export default class CronService {
       const doc = await this.getDb({ id: payload.id });
       const tab = new Crontab({ ...doc, ...payload });
       tab.saved = false;
+      tab.recovery_from = Math.max(
+        Date.now(),
+        Number(doc.recovery_from || 0) + 1,
+      );
       tab.log_name = await this.getLogName(tab);
-      if (doc.isDisabled === 1 || isDemoEnv()) {
+      if (isDemoEnv()) {
+        tab.saved = doc.saved;
         return await this.updateDb(tab);
       }
 
-      // Keep the DB snapshot unchanged if deletion has an uncertain outcome.
-      // Recovery uses that snapshot after this mutation releases its lock.
-      await cronClient.delCron([String(doc.id)]);
-      const newDoc = await this.updateDb(tab);
+      if (doc.isDisabled === 1) {
+        const updated = await this.updateDb(tab);
+        await this.setCrontab(undefined, [doc.id!]);
+        updated.saved = true;
+        return updated;
+      }
 
-      if (this.shouldUseCronClient(newDoc)) {
+      const register = (row: Crontab) =>
+        cronClient.addCron([nodeCron(row, this.makeCommand(row))]);
+      const restoreTimer = async () => {
+        if (!this.shouldUseCronClient(doc)) return;
         try {
-          await cronClient.addCron([
-            {
-              name: doc.name || '',
-              id: String(newDoc.id),
-              schedule: newDoc.schedule!,
-              command: this.makeCommand(newDoc),
-              extra_schedules: newDoc.extra_schedules || [],
-            },
-          ]);
+          await register(doc);
+        } catch (error) {
+          cronClient.readiness.invalidate();
+          await CrontabModel.update(
+            { saved: false },
+            { where: { id: doc.id } },
+          );
+          throw Object.assign(
+            new Error(t('原调度未能恢复，正在重试'), { cause: error }),
+            { status: 503 },
+          );
+        }
+      };
+      // addCron stages and atomically replaces a Node timer. Never tear down the
+      // old timer for a Node-to-Node edit that the database may still reject.
+      const handOff =
+        this.shouldUseCronClient(doc) && !this.shouldUseCronClient(tab);
+      if (handOff) await cronClient.delCron([String(doc.id)]);
+      let newDoc: Crontab;
+      try {
+        newDoc = await this.updateDb(tab);
+      } catch (error) {
+        if (handOff) await restoreTimer();
+        throw error;
+      }
+
+      const useNode = this.shouldUseCronClient(newDoc);
+      const movingFromSystem =
+        useNode &&
+        !this.shouldUseCronClient(doc) &&
+        !this.isSpecialSchedule(doc.schedule);
+      // Remove the previous system entry before the new Node timer can fire.
+      if (movingFromSystem) await this.setCrontab();
+      if (useNode) {
+        try {
+          await register(newDoc);
         } catch (error: any) {
           // gRPC 注册新任务失败 → 回滚 DB 到旧数据，并尝试恢复旧调度注册
-          await CrontabModel.update(omit(doc, ['queued_token']), {
-            where: { id: doc.id },
-          });
-          if (this.shouldUseCronClient(doc)) {
-            try {
-              await cronClient.addCron([
-                {
-                  name: doc.name || '',
-                  id: String(doc.id),
-                  schedule: doc.schedule!,
-                  command: this.makeCommand(doc),
-                  extra_schedules: doc.extra_schedules || [],
-                },
-              ]);
-            } catch (_recoveryError: any) {
-              this.logger.warn(
-                '[crontab] Failed to restore old cron job in scheduler after rollback:',
-                _recoveryError?.message || _recoveryError,
-              );
-            }
+          await this.updateDb(doc);
+          await restoreTimer();
+          if (movingFromSystem) {
+            await CrontabModel.update(
+              { saved: false },
+              { where: { id: doc.id } },
+            );
+            await this.setCrontab(undefined, [doc.id!]);
           }
           this.logger.error(
             '[crontab] Failed to register updated cron job in scheduler, update rolled back:',
             error?.message || error,
           );
           throw schedulerRegistrationError(
-            `${t('调度器注册失败，任务更新已回滚')}: ${(error as any)?.details || error?.message}`,
+            `${t('调度器注册失败，任务更新已回滚')}: ${
+              (error as any)?.details || error?.message
+            }`,
             error,
           );
         }
       }
 
-      await this.setCrontab();
+      if (movingFromSystem)
+        await CrontabModel.update({ saved: true }, { where: { id: doc.id } });
+      else await this.setCrontab(undefined, [doc.id!]);
+      newDoc.saved = true;
       return newDoc;
     });
   }
 
   public async updateDb(payload: Crontab): Promise<Crontab> {
-    await CrontabModel.update(payload, { where: { id: payload.id } });
+    // A concurrent dispatch owns the runtime fields, including during rollback.
+    await CrontabModel.update(payload, {
+      where: { id: payload.id },
+      fields: [
+        'name',
+        'command',
+        'schedule',
+        'timestamp',
+        'saved',
+        'labels',
+        'sub_id',
+        'extra_schedules',
+        'task_before',
+        'task_after',
+        'log_name',
+        'work_dir',
+        'allow_multiple_instances',
+        'skip_if_pending',
+        'max_queue_wait',
+        'catchup_seconds',
+        'recovery_from',
+      ],
+    });
     return await this.getDb({ id: payload.id });
   }
 
@@ -235,9 +310,12 @@ export default class CronService {
     status,
     pid,
     log_path,
-    last_running_time = 0,
+    last_running_time,
     last_execution_time = 0,
     exit_code,
+    trigger_id,
+    trigger_stopped,
+    finished_at,
   }: {
     ids: number[];
     status: CrontabStatus;
@@ -246,63 +324,62 @@ export default class CronService {
     last_running_time: number;
     last_execution_time: number;
     exit_code?: number;
+    trigger_id?: string;
+    trigger_stopped?: boolean;
+    finished_at?: number;
   }) {
     if (log_path && log_path !== '/dev/null') {
       resolveLogPath(config.logPath, log_path);
     }
-    let options: any = {
+    const options: any = {
       status,
       pid,
       log_path,
       last_execution_time,
     };
-    if (last_running_time > 0) {
+    if (last_running_time != null && last_running_time > 0) {
       options.last_running_time = last_running_time;
     }
 
     for (const id of ids) {
-      let cron;
-      try {
-        cron = await this.getDb({ id });
-      } catch (err) { }
-      if (!cron) {
+      if (!(await CrontabModel.findByPk(id, { attributes: ['id'] }))) continue;
+      if (
+        trigger_id &&
+        [CrontabStatus.running, CrontabStatus.idle].includes(status)
+      ) {
+        await new TriggerHistory(CrontabModel.sequelize!).reportInstance(
+          trigger_id,
+          id,
+          status === CrontabStatus.running,
+          pid,
+          log_path,
+          last_execution_time,
+          last_running_time,
+          exit_code,
+          trigger_stopped,
+          finished_at,
+        );
         continue;
       }
-      if (status === CrontabStatus.idle && log_path !== cron.log_path) {
-        options = omit(options, ['status', 'log_path', 'pid']);
-      }
 
-      // Manage RunningInstance records for status transitions from shell scripts
-      if (status === CrontabStatus.running) {
-        // Create a new running instance record
-        await RunningInstanceModel.create({
-          cron_id: id,
-          pid: pid || undefined,
-          log_path: log_path || undefined,
-          started_at: last_execution_time || dayjs().unix(),
-          status: InstanceStatus.running,
-        });
-      } else if (status === CrontabStatus.idle) {
-        // Mark the matching running instance as finished
-        const finishedAt = dayjs().unix();
-        const instanceStatus =
-          exit_code !== undefined && exit_code !== null && exit_code !== 0
-            ? InstanceStatus.error
-            : InstanceStatus.finished;
-        await RunningInstanceModel.update(
-          {
-            finished_at: finishedAt,
-            status: instanceStatus,
-            exit_code: exit_code ?? undefined,
-          },
-          {
-            where: {
-              cron_id: id,
-              pid: pid || undefined,
-              status: InstanceStatus.running,
-            },
-          },
-        );
+      if (status === CrontabStatus.running || status === CrontabStatus.idle) {
+        if (
+          Number.isSafeInteger(pid) &&
+          pid > 0 &&
+          Number.isSafeInteger(last_execution_time) &&
+          last_execution_time > 0
+        ) {
+          await new TriggerHistory(CrontabModel.sequelize!).reportLegacy(
+            id,
+            status === CrontabStatus.running,
+            pid,
+            log_path,
+            last_execution_time,
+            last_running_time ?? 0,
+            exit_code,
+          );
+        }
+        continue;
       }
 
       await CrontabModel.update(
@@ -312,8 +389,40 @@ export default class CronService {
     }
   }
 
-  public async remove(ids: number[]) {
+  public async remove(
+    targets: (
+      | number
+      | {
+          id: number;
+          script: string;
+          command?: string;
+          sub_id?: number | null;
+          revision?: number;
+        }
+    )[],
+  ) {
     return withSchedulerMutation(async () => {
+      const ids = targets.map((target) =>
+        typeof target === 'number' ? target : target.id,
+      );
+      for (const target of targets) {
+        if (typeof target === 'number') continue;
+        const current = await CrontabModel.findByPk(target.id);
+        if (
+          !current ||
+          cronOperand(current.command, true) !== target.script ||
+          (target.command !== undefined &&
+            current.command !== target.command) ||
+          (target.revision !== undefined &&
+            current.recovery_from !== target.revision) ||
+          (target.sub_id !== undefined &&
+            (current.sub_id ?? null) !== target.sub_id)
+        ) {
+          throw Object.assign(new Error(t('任务已修改，请刷新后重试')), {
+            status: 409,
+          });
+        }
+      }
       await cronClient.delCron(ids.map(String));
       await CrontabModel.destroy({ where: { id: ids } });
       await this.setCrontab();
@@ -352,7 +461,7 @@ export default class CronService {
     }
   }
 
-  private formatViewQuery(query: any, viewQuery: any) {
+  private formatViewQuery(query: any, viewQuery: any, forDisplay: boolean) {
     if (viewQuery.filters && viewQuery.filters.length > 0) {
       const primaryOperate = viewQuery.filterRelation === 'or' ? Op.or : Op.and;
       if (!query[primaryOperate]) {
@@ -363,6 +472,19 @@ export default class CronService {
         let q: any = {};
         let operate2: any = null;
         let operate: any = null;
+        if (
+          property === 'status' &&
+          (operation === 'In' || operation === 'Nin')
+        ) {
+          query[primaryOperate].push(
+            statusFilter(
+              Array.isArray(value) ? value : [value],
+              operation === 'Nin',
+              forDisplay,
+            ),
+          );
+          continue;
+        }
         switch (operation) {
           case 'Reg':
             operate = Op.like;
@@ -373,42 +495,16 @@ export default class CronService {
             operate2 = Op.and;
             break;
           case 'In':
-            if (
-              property === 'status' &&
-              !value.includes(CrontabStatus.disabled)
-            ) {
-              q[Op.and] = [
-                { [property]: Array.isArray(value) ? value : [value] },
-                { isDisabled: 0 },
-              ];
-            } else {
-              q[Op.or] = [
-                {
-                  [property]: Array.isArray(value) ? value : [value],
-                },
-                property === 'status' && value.includes(CrontabStatus.disabled)
-                  ? { isDisabled: 1 }
-                  : {},
-              ];
-            }
+            q[property] = Array.isArray(value) ? value : [value];
             break;
           case 'Nin':
-            q[Op.and] = [
+            q[Op.or] = [
               {
-                [Op.or]: [
-                  {
-                    [property]: {
-                      [Op.notIn]: Array.isArray(value) ? value : [value],
-                    },
-                  },
-                  {
-                    [property]: { [Op.is]: null },
-                  },
-                ],
+                [property]: {
+                  [Op.notIn]: Array.isArray(value) ? value : [value],
+                },
               },
-              property === 'status' && value.includes(2)
-                ? { isDisabled: { [Op.ne]: 1 } }
-                : {},
+              { [property]: { [Op.is]: null } },
             ];
             break;
           default:
@@ -484,7 +580,7 @@ export default class CronService {
     }
   }
 
-  private formatFilterQuery(query: any, filterQuery: any) {
+  private formatFilterQuery(query: any, filterQuery: any, forDisplay: boolean) {
     if (!isEmpty(filterQuery)) {
       if (!query[Op.and]) {
         query[Op.and] = [];
@@ -494,11 +590,7 @@ export default class CronService {
         let q: any = {};
         if (!filterQuery[key]) continue;
         if (key === 'status') {
-          if (filterQuery[key].includes(CrontabStatus.disabled)) {
-            q = { [Op.or]: [{ [key]: filterQuery[key] }, { isDisabled: 1 }] };
-          } else {
-            q = { [Op.and]: [{ [key]: filterQuery[key] }, { isDisabled: 0 }] };
-          }
+          q = statusFilter(filterQuery[key], false, forDisplay);
         } else {
           q[key] = filterQuery[key];
         }
@@ -528,14 +620,17 @@ export default class CronService {
     }
   }
 
-  public async crontabs(params?: {
-    searchValue: string;
-    page: string;
-    size: string;
-    sorter: string;
-    filters: string;
-    queryString: string;
-  }): Promise<{ data: Crontab[]; total: number }> {
+  public async crontabs(
+    params?: {
+      searchValue: string;
+      page: string;
+      size: string;
+      sorter: string;
+      filters: string;
+      queryString: string;
+    },
+    forDisplay = false,
+  ): Promise<{ data: Crontab[]; total: number }> {
     const searchText = params?.searchValue;
     const page = Number(params?.page || '0');
     const size = Number(params?.size || '0');
@@ -551,9 +646,9 @@ export default class CronService {
       ['createdAt', 'DESC'],
     ];
 
-    this.formatViewQuery(query, viewQuery);
+    this.formatViewQuery(query, viewQuery, forDisplay);
     this.formatSearchText(query, searchText);
-    this.formatFilterQuery(query, filterQuery);
+    this.formatFilterQuery(query, filterQuery, forDisplay);
     this.formatViewSort(order, viewQuery);
 
     if (sorterQuery) {
@@ -564,7 +659,13 @@ export default class CronService {
     }
     let condition: FindOptions<Crontab> = {
       where: query,
-      order: order as Order,
+      order: (forDisplay
+        ? order.map(([field, dir]) => [
+            field === 'status' ? visibleStatus : field,
+            dir,
+          ])
+        : order) as Order,
+      ...(forDisplay ? { attributes: visibleAttributes } : {}),
     };
     if (page && size) {
       condition.offset = (page - 1) * size;
@@ -579,301 +680,76 @@ export default class CronService {
     }
   }
 
-  public async getDb(query: FindOptions<Crontab>['where']): Promise<Crontab> {
-    const doc: any = await CrontabModel.findOne({ where: { ...query } });
+  public async getDb(
+    query: FindOptions<Crontab>['where'],
+    projection: boolean | FindOptions['attributes'] = false,
+  ): Promise<Crontab> {
+    const attributes = projection === true ? visibleAttributes : projection;
+    const doc: any = await CrontabModel.findOne({
+      where: { ...query },
+      ...(attributes && { attributes }),
+    });
     if (!doc) {
       throw new Error(`Cron ${JSON.stringify(query)} not found`);
     }
     return doc.get({ plain: true });
   }
 
-  public async run(ids: number[]) {
-    const queuedToken = randomUUID();
-    await CrontabModel.update(
-      { status: CrontabStatus.queued, queued_token: queuedToken },
-      { where: { id: ids } },
-    );
-    ids.forEach((id) => {
-      this.runSingle(id, queuedToken);
-    });
+  public async run(ids: number[], source: 'manual' | 'boot' = 'manual') {
+    return this.execution.run(ids, source);
   }
 
-  public async stop(ids: number[]) {
-    const docs = await CrontabModel.findAll({ where: { id: ids } });
-    // Cancel the queued snapshot first, so a late spawn cannot claim it.
-    for (const doc of docs) {
-      if (doc.status === CrontabStatus.queued) {
-        const [cancelled] = await CrontabModel.update(
-          { status: CrontabStatus.idle, pid: null, queued_token: null } as any,
-          {
-            where: {
-              id: doc.id,
-              status: CrontabStatus.queued,
-              [Op.and]: [
-                where(colFn('log_path'), { [Op.eq]: doc.log_path ?? null }),
-                where(colFn('queued_token'), {
-                  [Op.eq]: doc.queued_token ?? null,
-                }),
-              ],
-            },
-          }
-        );
-        // A concurrent claim may have won; capture its PID before signalling.
-        if (!cancelled) await doc.reload();
-      }
-    }
-    const stoppingInstances = await RunningInstanceModel.findAll({
-      attributes: ['id', 'pid', 'cron_id'],
-      where: { cron_id: ids, status: InstanceStatus.running },
-    });
-    const targets = new Set<number>(
-      [
-        ...stoppingInstances.map((instance) => instance.pid),
-        ...docs
-          .filter((doc) => doc.status === CrontabStatus.running)
-          .map((doc) => doc.pid),
-      ].filter((pid): pid is number => typeof pid === 'number' && pid > 0)
-    );
-    const stopped = new Set<number>();
-    for (const pid of targets) {
-      try {
-        await killTask(pid, true);
-        stopped.add(pid);
-      } catch (error) {
-        this.logger.error(
-          t('[panel][停止任务失败] PID: %s, 错误: %s'),
-          pid,
-          asError(error).message
-        );
-      }
-    }
-    const stoppedIds = stoppingInstances
-      .filter((instance) => instance.pid && stopped.has(instance.pid))
-      .map((instance) => instance.id!);
-    if (stoppedIds.length) {
-      await RunningInstanceModel.update(
-        { status: InstanceStatus.stopped, finished_at: dayjs().unix() },
-        { where: { id: stoppedIds } }
-      );
-    }
-    for (const doc of docs) {
-      if (
-        doc.status !== CrontabStatus.running ||
-        (doc.pid && !stopped.has(doc.pid))
-      )
-        continue;
-      const remaining = await RunningInstanceModel.count({
-        where: { cron_id: doc.id, status: InstanceStatus.running },
-      });
-      if (remaining) continue;
-      await CrontabModel.update(
-        { status: CrontabStatus.idle, pid: null, queued_token: null } as any,
-        {
-          where: {
-            id: doc.id,
-            status: CrontabStatus.running,
-            [Op.and]: [
-              where(colFn('queued_token'), { [Op.eq]: doc.queued_token ?? null }),
-              where(colFn('pid'), { [Op.eq]: doc.pid ?? null }),
-              where(colFn('log_path'), { [Op.eq]: doc.log_path ?? null }),
-            ],
-          },
-        }
-      );
-    }
+  public async stop(ids: number[], requestId?: string) {
+    return this.execution.stop(ids, requestId);
   }
 
-  public async stopInstance(instanceId: number) {
-    const instance = await RunningInstanceModel.findOne({
-      where: { id: instanceId, status: InstanceStatus.running },
-    });
-    if (!instance) {
-      return { code: 400, message: t('实例不存在或已停止') };
-    }
-    if (instance.pid) {
-      try {
-        await killTask(instance.pid);
-      } catch (error) {
-        this.logger.error(
-          t("[panel][停止实例失败] 实例ID: %s, PID: %s, 错误: %s"), instanceId, instance.pid, error,
-        );
-      }
-    }
-    await RunningInstanceModel.update(
-      { status: InstanceStatus.stopped, finished_at: dayjs().unix(), exit_code: 143 },
-      { where: { id: instanceId } },
-    );
+  public async resumePendingStops(
+    history: TriggerHistory,
+    requests: Awaited<ReturnType<TriggerHistory['pendingStops']>>,
+    batches: Awaited<ReturnType<TriggerHistory['pendingStopBatches']>> = [],
+  ) {
+    return this.execution.resumePendingStops(history, requests, batches);
+  }
 
-    // Check if there are still other running instances for this cron
-    const otherRunning = await RunningInstanceModel.count({
-      where: { cron_id: instance.cron_id, status: InstanceStatus.running },
-    });
-    if (otherRunning === 0) {
-      await CrontabModel.update(
-        { status: CrontabStatus.idle, pid: undefined },
-        { where: { id: instance.cron_id } },
-      );
-    }
-    return { code: 200, message: t('实例已停止') };
+  public stopInstance(cronId: number, instanceId: number) {
+    return this.execution.stopInstance(cronId, instanceId);
   }
 
   private async runSingle(
     cronId: number,
     expectedToken?: string,
+    triggerId?: string,
+    submitted?: Crontab,
   ): Promise<number | void> {
-    return taskLimit.manualRunWithCronLimit(async () => {
-      let absolutePath: string | undefined;
-      let logPath: string | undefined;
-      let queuedLogPath: string | null | undefined;
-      let queuedToken: string | null = null;
-      let claimed = false;
-      try {
-        const cron = await this.getDb({ id: cronId });
-        if (
-          cron.status !== CrontabStatus.queued ||
-          (expectedToken !== undefined && cron.queued_token !== expectedToken)
-        ) return;
-        queuedToken = cron.queued_token ?? null;
-        queuedLogPath = cron.log_path ?? null;
-        const { id, command, log_name } = cron;
-        const uniqPath =
-          log_name === '/dev/null' || !log_name
-            ? await getUniqPath(command, `${id}`)
-            : log_name;
-        const logTime = dayjs().format('YYYY-MM-DD-HH-mm-ss-SSS');
-        logPath = `${uniqPath}/${logTime}.log`;
-        absolutePath = resolveFileAccess(config.logPath, [logPath]);
-        if (!absolutePath)
-          throw new Error('Log path is outside the log directory');
-        await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-        const outputPath = absolutePath;
-        const cp = spawn(
-          `real_log_path=${logPath} no_delay=true ${this.makeCommand(
-            cron,
-            true
-          )}`,
-          { shell: '/bin/bash' }
-        );
-        // Install observers before the first await: very short children may already exit.
-        const { completed } = observeChildProcess(cp, {
-          onStart: async () => {
-            try {
-              const [count] = await CrontabModel.update(
-                {
-                  status: CrontabStatus.running,
-                  pid: cp.pid,
-                  log_path: logPath,
-                },
-                {
-                  where: {
-                    id,
-                    status: CrontabStatus.queued,
-                    [Op.and]: [
-                      where(colFn('queued_token'), { [Op.eq]: queuedToken }),
-                      where(colFn('log_path'), { [Op.eq]: queuedLogPath }),
-                    ],
-                  },
-                }
-              );
-              if (count !== 1)
-                throw new Error(
-                  'Task was stopped or superseded before startup'
-                );
-              claimed = true;
-            } catch (error) {
-              if (cp.pid) await killTask(cp.pid, true);
-              throw error;
-            }
-          },
-          onStdout: (message) => logStreamManager.write(outputPath, message),
-          onStderr: (message) => logStreamManager.write(outputPath, message),
-        });
-        const result = await completed;
-        if (result.error) {
-          this.logger.error(
-            t('[panel][执行任务失败] 任务ID: %s, 错误: %s'),
-            id,
-            result.error.message
-          );
-        }
-        this.logger.info(
-          t('[panel][执行任务结束] 任务ID: %s, 退出码: %j'),
-          id,
-          result.code
-        );
-        return { ...cron, pid: cp.pid, ...result } as any;
-      } catch (error) {
-        this.logger.error(
-          t('[panel][创建任务失败] 任务ID: %s, 错误: %s'),
-          cronId,
-          asError(error).message
-        );
-      } finally {
-        try {
-          if (absolutePath) await logStreamManager.closeStream(absolutePath);
-        } catch (error) {
-          this.logger.error(
-            t('[panel][关闭任务日志失败] %s'),
-            asError(error).message
-          );
-        }
-        try {
-          // Do not overwrite a newer run's state or its script-reported exit code.
-          await CrontabModel.update(
-            { status: CrontabStatus.idle, pid: null, queued_token: null } as any,
-            {
-              where: {
-                id: cronId,
-                [Op.and]: where(colFn('queued_token'), { [Op.eq]: queuedToken }),
-                [Op.or]: [
-                  ...(queuedLogPath !== undefined && !claimed
-                    ? [
-                        {
-                          status: CrontabStatus.queued,
-                          [Op.and]: where(colFn('log_path'), {
-                            [Op.eq]: queuedLogPath,
-                          }),
-                        },
-                      ]
-                    : []),
-                  ...(claimed && logPath
-                    ? [{ log_path: logPath, status: CrontabStatus.running }]
-                    : []),
-                ],
-              },
-            }
-          );
-        } catch (error) {
-          this.logger.error(
-            t('[panel][清理任务状态失败] %s'),
-            asError(error).message
-          );
-        }
-      }
-    });
+    return this.execution.runSingle(
+      cronId,
+      expectedToken,
+      triggerId,
+      submitted,
+    );
   }
 
   public async disabled(ids: number[]) {
     return withSchedulerMutation(async () => {
       await cronClient.delCron(ids.map(String));
-      await CrontabModel.update({ isDisabled: 1 }, { where: { id: ids } });
-      await this.setCrontab();
+      await CrontabModel.update(
+        { isDisabled: 1, saved: false },
+        { where: { id: ids } },
+      );
+      await this.setCrontab(undefined, ids);
     });
   }
 
   public async enabled(ids: number[]) {
     return withSchedulerMutation(async () => {
-      await CrontabModel.update({ isDisabled: 0 }, { where: { id: ids } });
+      await CrontabModel.update(
+        { isDisabled: 0, recovery_from: Date.now() },
+        { where: { id: ids } },
+      );
       const docs = await CrontabModel.findAll({ where: { id: ids } });
       const crons = docs
         .filter((x) => this.shouldUseCronClient(x))
-        .map((doc) => ({
-          name: doc.name || '',
-          id: String(doc.id),
-          schedule: doc.schedule!,
-          command: this.makeCommand(doc),
-          extra_schedules: doc.extra_schedules || [],
-        }));
+        .map((doc) => nodeCron(doc, this.makeCommand(doc)));
 
       if (isDemoEnv()) {
         return;
@@ -889,165 +765,65 @@ export default class CronService {
           error?.message || error,
         );
         throw schedulerRegistrationError(
-          `${t('调度器注册失败，任务启用已回滚')}: ${(error as any)?.details || error?.message}`,
+          `${t('调度器注册失败，任务启用已回滚')}: ${
+            (error as any)?.details || error?.message
+          }`,
           error,
         );
       }
-      await this.setCrontab();
+      await CrontabModel.update({ saved: false }, { where: { id: ids } });
+      await this.setCrontab(undefined, ids);
     });
   }
 
   public async log(
     id: number,
-    options: LogReadOptions = {},
-  ): Promise<{
-    content: string;
-    status: string;
-    offset: number;
-    nextOffset: number;
-    total: number;
-    truncated: boolean;
-  }> {
-    const doc = await this.getDb({ id });
-    if (!doc) {
-      return {
-        content: '',
-        status: 'empty',
-        offset: 0,
-        nextOffset: 0,
-        total: 0,
-        truncated: false,
-      };
-    }
-    if (doc.log_name === '/dev/null') {
-      return {
-        content: t('日志设置为忽略'),
-        status: 'ignored',
-        offset: 0,
-        nextOffset: 0,
-        total: 0,
-        truncated: false,
-      };
-    }
-    const absolutePath = doc.log_path
-      ? resolveLogPath(config.logPath, doc.log_path)
-      : '';
-    const logFileExist = doc.log_path && (await fileExist(absolutePath));
-    if (logFileExist) {
-      const chunk = await readLogChunk(`${absolutePath}`, options);
-      const isRunning =
-        typeof doc.status === 'number' &&
-        [CrontabStatus.running, CrontabStatus.queued].includes(doc.status);
-      return {
-        ...chunk,
-        status: isRunning ? 'running' : 'completed',
-      };
-    } else {
-      const status =
-        typeof doc.status === 'number' &&
-        [CrontabStatus.queued, CrontabStatus.running].includes(doc.status)
-          ? 'running'
-          : 'notFound';
-      return {
-        content: status === 'running' ? t('运行中...') : t('日志不存在...'),
-        status,
-        offset: 0,
-        nextOffset: 0,
-        total: 0,
-        truncated: false,
-      };
-    }
+    options: CronLogOptions = {},
+  ): Promise<CronLogResult> {
+    return new CronLogReader((cronId, attributes) =>
+      this.getDb({ id: cronId }, attributes),
+    ).log(id, options);
+  }
+
+  public async logBytes(
+    id: number,
+    options: CronLogOptions = {},
+  ): Promise<CronLogResult<Buffer>> {
+    return new CronLogReader((cronId, attributes) =>
+      this.getDb({ id: cronId }, attributes),
+    ).log(id, options, true);
   }
 
   public async logs(id: number) {
-    const doc = await this.getDb({ id });
-    if (!doc || !doc.log_path || doc.log_path === '/dev/null') {
-      return [];
-    }
-
-    const relativeDir = path.dirname(`${doc.log_path}`);
-    const dir = path.dirname(resolveLogPath(config.logPath, doc.log_path));
-    const dirExist = await fileExist(dir);
-    if (dirExist) {
-      let files = await fs.readdir(dir);
-      return (
-        await Promise.all(
-          files.map(async (x) => ({
-            filename: x,
-            directory: relativeDir.replace(config.logPath, ''),
-            time: (await fs.lstat(`${dir}/${x}`)).birthtimeMs,
-          })),
-        )
-      ).sort((a, b) => b.time - a.time);
-    } else {
-      return [];
-    }
+    return new CronLogReader((cronId, attributes) =>
+      this.getDb({ id: cronId }, attributes),
+    ).logs(id);
   }
 
   private makeCommand(tab: Crontab, realTime?: boolean) {
-    let command = tab.command.trim();
-    if (!command.startsWith(TASK_PREFIX) && !command.startsWith(QL_PREFIX)) {
-      command = `${TASK_PREFIX}${tab.command}`;
-    }
-    let commandVariable = `real_time=${Boolean(realTime)} no_tee=true ID=${tab.id} `;
-    // Only include log_name if it has a truthy value to avoid passing null/undefined to shell
-    if (tab.log_name) {
-      commandVariable += `log_name=${tab.log_name} `;
-    }
-    if (tab.task_before) {
-      commandVariable += `task_before='${tab.task_before
-        .replace(/'/g, "'\\''")
-        .replace(/;? *\n/g, ';')
-        .trim()}' `;
-    }
-    if (tab.task_after) {
-      commandVariable += `task_after='${tab.task_after
-        .replace(/'/g, "'\\''")
-        .replace(/;? *\n/g, ';')
-        .trim()}' `;
-    }
-    if (tab.work_dir) {
-      commandVariable += `work_dir='${tab.work_dir.replace(/'/g, "'\\''")}' `;
-    }
-
-    const crontab_job_string = `${commandVariable}${command}`;
-    return crontab_job_string;
+    return makeCommand(tab, realTime);
   }
 
-  private async setCrontab(data?: { data: Crontab[]; total: number }) {
+  private async setCrontab(
+    data?: { data: Crontab[]; total: number },
+    appliedIds: number[] = [],
+  ) {
     const tabs = data ?? (await this.crontabs());
-    var crontab_string = '';
-    tabs.data.forEach((tab) => {
-      if (
-        tab.isDisabled === 1 ||
-        this.isNodeCron(tab) ||
-        this.isSpecialSchedule(tab.schedule)
-      ) {
-        crontab_string += '# ';
-        crontab_string += tab.schedule;
-        crontab_string += ' ';
-        crontab_string += this.makeCommand(tab);
-        crontab_string += '\n';
-      } else {
-        crontab_string += tab.schedule;
-        crontab_string += ' ';
-        crontab_string += this.makeCommand(tab);
-        crontab_string += '\n';
-      }
-    });
+    await new SystemCronAdapter(this.logger).publish(
+      tabs.data,
+      () => this.schedulerMode,
+      (tab) => this.makeCommand(tab),
+    );
+    // Only these registrations were acknowledged by this mutation. An unrelated
+    // file install cannot confirm a pending Node registration.
+    if (appliedIds.length) await this.markSchedulesSaved(appliedIds);
+  }
 
-    await writeFileWithLock(config.crontabFile, crontab_string);
-
-    if (this.schedulerMode === 'system') {
-      try {
-        execSync(`crontab ${config.crontabFile}`);
-      } catch (error: any) {
-        const errorMsg = error.message || String(error);
-        this.logger.error('[crontab] Failed to update system crontab:', errorMsg);
-      }
-    }
-
-    await CrontabModel.update({ saved: true }, { where: {} });
+  private async markSchedulesSaved(ids: number[]) {
+    await CrontabModel.update(
+      { saved: true },
+      { where: { id: ids, saved: false } },
+    );
   }
 
   public importCrontab() {
@@ -1067,11 +843,7 @@ export default class CronService {
         const command = line.replace(regex, '').trim();
         const schedule = line.replace(command, '').trim();
 
-        if (
-          command &&
-          schedule &&
-          isValidCronSchedule(schedule)
-        ) {
+        if (command && schedule && isValidCronSchedule(schedule)) {
           const name = namePrefix + '_' + index;
 
           const _crontab = await CrontabModel.findOne({
@@ -1107,18 +879,8 @@ export default class CronService {
         return false;
       });
       const regularCrons = tabs.data
-        .filter(
-          (x) =>
-            x.isDisabled !== 1 &&
-            this.shouldUseCronClient(x),
-        )
-        .map((doc) => ({
-          name: doc.name || '',
-          id: String(doc.id),
-          schedule: doc.schedule!,
-          command: this.makeCommand(doc),
-          extra_schedules: doc.extra_schedules || [],
-        }));
+        .filter((x) => x.isDisabled !== 1 && this.shouldUseCronClient(x))
+        .map((doc) => nodeCron(doc, this.makeCommand(doc)));
 
       if (isDemoEnv()) {
         await writeFileWithLock(config.crontabFile, '');
@@ -1131,6 +893,7 @@ export default class CronService {
       await this.setCrontab(tabs);
       try {
         await cronClient.addCron(regularCrons, requireScheduler);
+        await this.markSchedulesSaved(tabs.data.map((row) => row.id!));
       } catch (error: any) {
         this.logger.warn(
           '[crontab] Failed to register cron job in scheduler: %s',
@@ -1147,7 +910,14 @@ export default class CronService {
       (x) => !x.isDisabled && this.isBootSchedule(x.schedule),
     );
     if (bootTasks.length > 0) {
-      await this.run(bootTasks.map((task) => task.id!));
+      await this.run(
+        bootTasks.map((task) => task.id!),
+        'boot',
+      );
     }
+  }
+
+  public async recoverQueuedTasks() {
+    await this.execution.recoverQueued();
   }
 }

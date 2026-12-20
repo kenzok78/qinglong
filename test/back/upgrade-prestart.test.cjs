@@ -10,6 +10,24 @@ const {
   repairDependencies,
 } = require('../../cli/src/internal/maintenance/upgradePrestart.cjs');
 
+function checkGroupSignals(t) {
+  const kill = t.mock.method(process, 'kill');
+  return () => {
+    if (process.platform === 'win32') return;
+    const groups = kill.mock.calls
+      .filter(
+        (call) => call.arguments[0] < 0 && call.arguments[1] === 'SIGKILL',
+      )
+      .map((call) => call.arguments[0]);
+    assert.ok(groups.length > 0);
+    assert.equal(
+      new Set(groups).size,
+      groups.length,
+      'a retired process group was signalled twice',
+    );
+  };
+}
+
 for (const [version, exitCode] of [
   ['2.23.0', 0],
   ['2.23.0', 1],
@@ -23,7 +41,10 @@ for (const [version, exitCode] of [
       survivor = path.join(root, 'survivor');
     await fs.mkdir(path.join(source, 'node_modules'), { recursive: true });
     await fs.mkdir(path.join(statics, 'build/bootstrap'), { recursive: true });
-    await fs.writeFile(path.join(source, 'version.yaml'), `version: ${version}`);
+    await fs.writeFile(
+      path.join(source, 'version.yaml'),
+      `version: ${version}`,
+    );
     await fs.writeFile(path.join(statics, 'build/app.js'), 'backend');
     await fs.writeFile(
       path.join(statics, 'build-info.json'),
@@ -33,22 +54,24 @@ for (const [version, exitCode] of [
       path.join(statics, 'build/bootstrap/upgradeProbe.js'),
       `
       const fs=require('node:fs'),crypto=require('node:crypto');
-      require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(
-        `setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(
-          survivor,
-        )},'escaped'),600);`,
-      )}],{stdio:'inherit'});
+      require('node:child_process').spawn(process.execPath,['-e',
+        "setTimeout(()=>require('node:fs').writeFileSync(process.argv[1],'escaped'),600);",
+        ${JSON.stringify(survivor)}],{stdio:'inherit'});
       process.send({type:'upgrade-probe',ok:${
         exitCode === 0
-      },message:'simulated prestart failure',build:{sourceCommit:'a'.repeat(40),version:${JSON.stringify(version)},backendSha256:crypto.createHash('sha256').update('backend').digest('hex')}},()=>process.exit(${exitCode}));
+      },message:'simulated prestart failure',build:{sourceCommit:'a'.repeat(40),version:${JSON.stringify(
+        version,
+      )},backendSha256:crypto.createHash('sha256').update('backend').digest('hex')}},()=>process.exit(${exitCode}));
     `,
     );
+    const checkSignals = checkGroupSignals(t);
     const operation = prestartBackend(
       { source, static: statics },
       { target: { arch: 'armv6' }, limits: { heapMb: 128, timeoutMs: 3000 } },
     );
     if (exitCode) await assert.rejects(operation, /simulated prestart failure/);
     else await operation;
+    checkSignals();
     assert.deepEqual((await fs.readdir(root)).sort(), ['source', 'static']);
     await new Promise((r) => setTimeout(r, 700));
     await assert.rejects(fs.access(survivor), { code: 'ENOENT' });
@@ -84,6 +107,7 @@ for (const phase of ['install', 'rebuild'])
     `,
       { mode: 0o755 },
     );
+    const checkSignals = checkGroupSignals(t);
     await assert.rejects(
       repairDependencies(source, {
         target: { arch: 'armv6' },
@@ -96,6 +120,7 @@ for (const phase of ['install', 'rebuild'])
       }),
       /simulated repair failure/,
     );
+    checkSignals();
     assert.equal(
       await fs.readFile(path.join(source, 'node_modules/old'), 'utf8'),
       'preserved',
@@ -133,12 +158,10 @@ test('cancelled dependency repair kills descendants and retains the original tre
     path.join(bin, 'pnpm'),
     `#!${process.execPath}
     if(process.argv[2]==='--version'){console.log('8.3.1');process.exit(0);}
-    require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(
-      `process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(
-        started,
-      )},'started');setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(
-        survivor,
-      )},'escaped'),1400);`,
+    require('node:child_process').spawn(process.execPath,['-e',
+      "process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.argv[1],'started');setTimeout(()=>require('node:fs').writeFileSync(process.argv[2],'escaped'),1400);",
+      ${JSON.stringify(started)},${JSON.stringify(
+      survivor,
     )}],{stdio:'inherit'});
     setInterval(()=>{},1000);
   `,
@@ -314,11 +337,9 @@ test('prestart deadline kills its process group and removes temporary data', asy
   await fs.writeFile(
     path.join(statics, 'build/bootstrap/upgradeProbe.js'),
     `
-    require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(
-      `setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(
-        survivor,
-      )},'escaped'),2200)`,
-    )}],{stdio:'ignore'});
+    require('node:child_process').spawn(process.execPath,['-e',
+      "setTimeout(()=>require('node:fs').writeFileSync(process.argv[1],'escaped'),2200)",
+      ${JSON.stringify(survivor)}],{stdio:'ignore'});
     setInterval(()=>{},1000);
   `,
   );

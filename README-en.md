@@ -109,13 +109,15 @@ The package includes a [remote management skill](cli/skills/qinglong-cli/SKILL.m
 git clone https://github.com/whyour/qinglong.git
 cd qinglong
 cp .env.example .env
-# Recommended use pnpm https://pnpm.io/zh/installation
+# Recommended use pnpm https://pnpm.io/installation
 npm install -g pnpm@8.3.1
 pnpm install
 pnpm start
 ```
 
-Open your browser and visit <http://127.0.0.1:5700>
+Open your browser and visit <http://127.0.0.1:8000>. The development server proxies API requests to the backend on port 5700.
+
+The backend starts with `ts-node/register/transpile-only`, skipping type checking during development, and restarts automatically after source changes. Run `pnpm build:back` for full type checking. `[boot:timing]` logs report startup stages. Development builds skip gzip generation; production builds retain gzip compression. Keep frontend caches and the `data` directory during normal development to avoid rebuilding dependencies, initializing the database and generating certificates on each start.
 
 ## Links
 
@@ -124,7 +126,6 @@ Open your browser and visit <http://127.0.0.1:5700>
 - [Ant Design](https://ant.design)
 - [Ant Design Pro](https://pro.ant.design/)
 - [Umijs](https://umijs.org)
-- [darkreader](https://github.com/darkreader/darkreader)
 - [admin-server](https://github.com/sunpu007/admin-server)
 
 ## Name Origin

@@ -3,12 +3,12 @@ set -eu
 
 # The official Node 24 Bookworm image does not cover s390x. Use the same
 # verified upstream release archive on every supported Debian architecture.
-version=24.18.1
+version=24.24.0
 case "${1:?Missing Docker TARGETARCH}" in
-  amd64) arch=x64; checksum=d6c664df3f3f61458e8c277585571328522d705166723a7c7823a9253a4d15a0 ;;
-  arm64) arch=arm64; checksum=7201e3a09dc825bac57867c81913e2b8f0ef87d04cb9082af4cda82f6ff3d88c ;;
-  ppc64le) arch=ppc64le; checksum=c47812c13862be7f6e71194c434c4d78a99096e72efb9c31a2627437e056d669 ;;
-  s390x) arch=s390x; checksum=acf57bd726f35afc2ba8475194e5a8bd532c00e1a3b2436295b2fbdde199d0e9 ;;
+  amd64) arch=x64; checksum=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;;
+  arm64) arch=arm64; checksum=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;;
+  ppc64le) arch=ppc64le; checksum=1b9c39f20f4eaa1c54b2627effd91141c9c069e57dcc395d3bfe57e62d45ef72 ;;
+  s390x) arch=s390x; checksum=5051aa0174448b533fb43a470de638111931d9b4e3d136a238070fe3358a0046 ;;
   *) echo "Node ${version} has no supported Debian binary for TARGETARCH=$1" >&2; exit 1 ;;
 esac
 

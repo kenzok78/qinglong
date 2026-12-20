@@ -1,5 +1,6 @@
 export interface Credentials {
   url: string;
+  allowHttpFor?: string;
   clientId: string;
   clientSecret: string;
 }
@@ -27,10 +28,12 @@ export interface TaskList {
 
 export type Command =
   | { kind: 'help' }
-  | { kind: 'login'; url: string }
+  | { kind: 'login'; url: string; allowHttp?: boolean }
   | { kind: 'status'; scope?: string }
   | { kind: 'logout' }
   | { kind: 'list'; search?: string; page: number; size: number }
   | { kind: 'get'; id: number }
-  | { kind: 'logs'; id: number; tail: number }
-  | { kind: 'run' | 'stop'; id: number };
+  | { kind: 'logs'; id: number; tail: number; triggerId?: string }
+  | { kind: 'run'; id: number; wait?: boolean; timeout?: number }
+  | { kind: 'wait'; id: number; triggerId: string; timeout: number }
+  | { kind: 'stop'; id: number };

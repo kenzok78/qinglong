@@ -2,7 +2,7 @@ import intl from 'react-intl-universal';
 import React, { PureComponent, useRef, useState, useEffect } from 'react';
 import { Button, message, Select, Form, Row, Col } from 'antd';
 import config from '@/utils/config';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { request } from '@/utils/http';
 import './index.less';
 import { DiffEditor } from '@monaco-editor/react';
@@ -39,7 +39,9 @@ const Diff = () => {
 
   const getSample = () => {
     request
-      .get(`${config.apiPrefix}configs/detail?path=${encodeURIComponent(origin)}`)
+      .get(
+        `${config.apiPrefix}configs/detail?path=${encodeURIComponent(origin)}`,
+      )
       .then(({ code, data }) => {
         if (code === 200) {
           setOriginValue(data);
@@ -155,8 +157,8 @@ const Diff = () => {
           oldValue={originValue}
           newValue={currentValue}
           splitView={true}
-          leftTitle="config.sh"
-          rightTitle="config.sample.sh"
+          leftTitle={origin}
+          rightTitle={current}
           disableWordDiff={true}
         />
       ) : (

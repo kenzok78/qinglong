@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 
 dir_shell=$QL_DIR/shell
+if [[ ${QL_TRIGGER_SOURCE:-} == system && -z ${QL_TRIGGER_ID:-} && ${ID:-} =~ ^[0-9]+$ ]]; then
+  . "$dir_shell/system-cron.sh"
+fi
 . "$dir_shell/share.sh"
 . "$dir_shell/api.sh"
 . "$dir_shell/task-timeout.sh"
@@ -22,7 +25,46 @@ single_hanle() {
 run_shell_script() {
   # Preserve inherited variables/functions, but contain exit, exec and shell
   # options so the task wrapper can run after hooks and report completion.
-  ( . "$@" )
+  (
+    if [[ -n ${QL_SCRIPT_START_FILE:-} && -r $1 ]]; then
+      local stamp=${EPOCHREALTIME:-}
+      if [[ $stamp == *.* ]]; then
+        stamp=${stamp/./}; stamp=${stamp:0:13}
+      else
+        stamp=$(date +%s%3N)
+      fi
+      if [[ $stamp =~ ^[0-9]{13}$ ]]; then
+        ( set -C; printf '%s' "$stamp" > "$QL_SCRIPT_START_FILE" ) 2>/dev/null || :
+      fi
+    fi
+    . "$@"
+  )
+}
+
+run_typescript_script() {
+  # A relocated data directory cannot inherit the panel's tsconfig. Preserve
+  # explicit projects and script-local configurations; use the panel only as a fallback.
+  local -x TS_NODE_PROJECT="${TS_NODE_PROJECT:-}"
+  local script_path="$1" search_dir skip_project=false
+  case "${TS_NODE_SKIP_PROJECT:-}" in
+    1|[yY]|[yY][eE][sS]|[tT][rR][uU][eE]) skip_project=true ;;
+  esac
+  if [[ -z $TS_NODE_PROJECT && $skip_project == false && -f "$dir_root/tsconfig.json" ]]; then
+    if [[ $script_path != /* ]]; then
+      script_path="${TS_NODE_CWD:-${TS_NODE_DIR:-$PWD}}/$script_path"
+    fi
+    script_path=$(realpath "$script_path" 2>/dev/null) || script_path=""
+    if [[ -n $script_path ]]; then
+      search_dir="${script_path%/*}"
+      while [[ ! -f "$search_dir/tsconfig.json" && -n $search_dir ]]; do
+        search_dir="${search_dir%/*}"
+      done
+      if [[ ! -f "${search_dir:-/}/tsconfig.json" ]]; then
+        TS_NODE_PROJECT="$dir_root/tsconfig.json"
+      fi
+    fi
+  fi
+  ts-node-transpile-only "$@"
 }
 
 define_program() {
@@ -34,7 +76,7 @@ define_program() {
   elif [[ $file_param == *.sh ]]; then
     which_program="run_shell_script"
   elif [[ $file_param == *.ts ]]; then
-    which_program="ts-node-transpile-only"
+    which_program="run_typescript_script"
   else
     which_program=""
   fi
@@ -42,6 +84,7 @@ define_program() {
 
 handle_log_path() {
   local file_param=$1
+  ql_task_clock_seconds=""
 
   if [[ -z $file_param ]]; then
     file_param="task"
@@ -60,9 +103,18 @@ handle_log_path() {
   fi
 
   if [[ $is_macos -ne 1 && $mtime_format == '%Y-%m-%d %H:%M:%S.%3N' ]]; then
-    # Render both representations from one clock snapshot, without parsing it
-    # again in a second date process.
-    IFS='|' read -r time log_time < <(date "+$mtime_format|%Y-%m-%d-%H-%M-%S-%3N")
+    local clock=${EPOCHREALTIME:-}
+    if [[ ${BASH_VERSINFO[0]} -ge 5 && $clock =~ ^[0-9]+\.[0-9]{6}$ ]]; then
+      ql_task_clock_seconds=${clock%.*}
+      local millis=${clock#*.}
+      millis=${millis:0:3}
+      printf -v time '%(%Y-%m-%d %H:%M:%S)T' "$ql_task_clock_seconds"
+      printf -v log_time '%(%Y-%m-%d-%H-%M-%S)T' "$ql_task_clock_seconds"
+      time+=".$millis"; log_time+="-$millis"
+    else
+      # Older Bash retains the original external clock path.
+      IFS='|' read -r time log_time < <(date "+$mtime_format|%Y-%m-%d-%H-%M-%S-%3N")
+    fi
   else
     time=$(date "+$mtime_format")
     log_time=$(format_log_time "$mtime_format" "$time")
@@ -83,7 +135,9 @@ handle_log_path() {
   else
     log_dir="$log_name"
   fi
-  log_path="$log_dir/$log_time.log"
+  local run_suffix=""
+  [[ ${QL_TRIGGER_ID:-} =~ ^[a-z0-9-]{1,120}$ ]] && run_suffix="-$QL_TRIGGER_ID"
+  log_path="$log_dir/$log_time$run_suffix.log"
 
   if [[ ${real_log_path:=} ]]; then
     log_path="$real_log_path"
@@ -137,7 +191,11 @@ init_begin_time() {
   else
     begin_time=$(format_time "$time_format" "$time")
   fi
-  begin_timestamp=$(format_timestamp "$time_format" "$time")
+  if [[ ${ql_task_clock_seconds:-} =~ ^[0-9]+$ ]]; then
+    begin_timestamp=$ql_task_clock_seconds
+  else
+    begin_timestamp=$(format_timestamp "$time_format" "$time")
+  fi
 }
 
 import_config "$@"
@@ -160,7 +218,11 @@ fi
 format_params "$@"
 define_program "${task_shell_params[@]}"
 handle_log_path "${task_shell_params[@]}"
+if [[ -n $ID && -z ${QL_TRIGGER_ID:-} ]]; then init_execution_id || exit 1; fi
 init_begin_time
 
-eval '. "$dir_shell/otask.sh"' "$cmd"
+eval '. "$dir_shell/otask.sh"' "$cmd" '; task_status=${PIPESTATUS[0]}'
+if [[ -n ${QL_TRIGGER_ID:-} || ${QL_TRIGGER_SOURCE:-} == system ]]; then
+  exit "$task_status"
+fi
 exit 0

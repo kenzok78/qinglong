@@ -16,7 +16,7 @@ import {
   Input,
 } from 'antd';
 import config from '@/utils/config';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { request } from '@/utils/http';
 import AppModal from './appModal';
 import {
@@ -317,9 +317,9 @@ const Setting = () => {
           style={{ height: '100%' }}
           defaultActiveKey="security"
           size="small"
-          tabPosition="top"
+          tabPlacement="top"
           onChange={tabChange}
-          destroyInactiveTabPane
+          destroyOnHidden
           items={[
             ...(!isDemoEnv
               ? [

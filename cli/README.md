@@ -43,12 +43,12 @@ ql auth logout --json
 
 ## 全量 OpenAPI 管理
 
-现在还支持任务/订阅创建、修改、删除，应用管理与密钥重置，以及环境变量、配置、脚本、日志、依赖、系统、仪表盘和用户管理。`ql api routes --json` 列出全部 143 条有效路由；3 条已下线文件读取接口不包含在内。新增命令在 [完整双语参考](skills/qinglong-cli/references/openapi.md) 中逐项列出，路由覆盖由 CI 与后端代码核对。
+现在还支持任务/订阅创建、修改、删除，应用管理与密钥重置，以及环境变量、配置、脚本、日志、依赖、系统、仪表盘和用户管理。`ql api routes --json` 列出当前版本的有效路由；3 条已下线文件读取接口不包含在内。新增命令在 [完整双语参考](skills/qinglong-cli/references/openapi.md) 中逐项列出，路由覆盖由 CI 与后端代码核对。
 
 ```sh
 ql task create --name demo --command 'task demo.js' --schedule '0 0 * * *' --json
 ql subscription create --type public-repo --url https://example.com/repo.git --alias demo --schedule-type crontab --schedule '0 0 * * *' --json
-ql app create --name agent --scopes crons,subscriptions --show-secrets --json
+ql app create --name agent --scopes crons,subscriptions,envs --show-secrets --json
 ql env create --data @envs.json --json
 ql api request PUT /open/crons/run --data '[12,13]' --json
 ```
@@ -68,7 +68,7 @@ ql api request PUT /open/crons/run --data '[12,13]' --json
 
 ### 应用凭据登录
 
-在面板创建专用应用，按需授予 crons、subscriptions、envs 等权限。`login` 与 `auth login` 等价；交互输入 Client ID 和不回显的 Client Secret，密钥不支持命令行参数。
+在面板创建专用应用，按需授予 crons、subscriptions 等权限。旧 scope 保留原有权限；仅读取时可选用 `crons:read`、`subscriptions:read`、`envs:read`、`configs:read`、`scripts:read`、`dependencies:read`、`logs:read`、`dashboard:read`。脚本和日志的只读权限也允许通过 POST 下载文件和校验目录版本；`GET /crons/import` 会写入任务，不属于只读操作。`login` 与 `auth login` 等价；交互输入 Client ID 和不回显的 Client Secret，密钥不支持命令行参数。
 
 ```sh
 ql login --url https://ql.example.com
@@ -97,7 +97,7 @@ ql app list --json
 
 `auth logout` 仅删除本机应用配置，不撤销服务端 token，也不清除父进程中的 QL_ACCESS_TOKEN。令牌模式仍可能继续访问；如需撤销访问，使用面板提供的应用或会话管理。重置应用密钥会使旧应用 token 失效，需要使用新密钥重新 login。
 
-URL 使用面板根地址，可包含代理路径前缀，不附加 `/open`。远程连接要求 HTTPS，回环地址允许 HTTP；不跟随重定向。2.x 应用 token 接口以查询参数传递凭据，代理应避免记录该查询字符串。401/403 不自动重放操作；直接令牌失效时需更换，CLI 不会转而使用保存的应用凭据。
+URL 使用面板根地址，可包含代理路径前缀，不附加 `/open`。远程连接默认要求 HTTPS，回环地址仍允许 HTTP。仅在确认网络路径可信时，可用 `ql login --url http://panel.example:5799 --allow-http` 显式允许该面板地址使用明文 HTTP。例外只随本次登录保存的地址生效，包括后续命令与令牌刷新；不影响 `QL_URL` / `QL_ACCESS_TOKEN` 直连。不跟随重定向，也不自动降级到 HTTP。2.x 应用 token 接口以查询参数传递凭据，代理应避免记录该查询字符串。401/403 不自动重放操作；直接令牌失效时需更换，CLI 不会转而使用保存的应用凭据。
 
 ## 输出契约
 
@@ -111,9 +111,22 @@ URL 使用面板根地址，可包含代理路径前缀，不附加 `/open`。�
 - `task run/stop`：`{code:200,data:{taskId:12,action:"run",accepted:true}}`。仅表示请求被接受，不表示任务成功完成。
 - 错误：`{code:1,message:"..."}`；退出码 1 为 API/网络/配置错误，2 为参数错误，3 为未登录、HTTP/API 401/403 或需要双因素验证；成功退出码 0。
 
-ID 必须为正整数，运行/停止一次操作一个任务。2.x 没有为此提供独立运行 ID 或幂等键，失败响应可能意味着执行结果未知，应先查询状态，禁止盲目重试。CLI 不自动重试 HTTP 请求。
+ID 必须为正整数，运行/停止一次操作一个任务。新面板的运行响应附带本轮 `triggerId`、受理时的 `state`（queued/skipped）和 `reason`，原 `taskId/action/accepted` 字段保留。旧面板不返回触发 ID 时，普通 run 保持原输出。运行请求尚无幂等键，失败响应可能意味着执行结果未知，应先查询状态，禁止盲目重试。CLI 不自动重试 HTTP 请求。
 
-日志是该任务最新日志，可能属于先前运行；`completed` 不代表成功。`--tail` 在客户端截取，不减少服务端读取量或网络传输量。日志与任务字段不自动脱敏，应按需读取并避免向聊天中暴露敏感信息。
+### 等待本轮执行与指定日志
+
+```sh
+ql task run 12 --wait --timeout 300 --json
+# 使用上述输出中的 triggerId；继续等待不会重新运行任务
+ql task wait 12 --trigger-id <triggerId> --timeout 300 --json
+ql task logs 12 --trigger-id <triggerId> --tail 200 --json
+```
+
+`run --wait` 只提交一次运行请求，随后每秒查询该触发。`task wait` 只读取已有触发，支持 `crons:read` 权限。等待超时默认 300 秒，范围 1–86400 秒，从取得运行响应后开始计算；run 的 `--timeout` 需与 `--wait` 同用。每次查询至多等待 30 秒，并受剩余等待时间限制。超时、鉴权或网络失败只结束本次等待，不会停止任务或重放运行；可凭输出中的触发 ID 再次调用 wait。等待期间令牌失效会退出，下次调用按原认证规则重新取得会话。
+
+成功确认 `finished` 且退出码为 0 时，stdout 返回 `{code:200,data:{taskId,action,triggerId,state,reason,exitCode}}`；run 发起的等待还保留 `accepted:true`。失败、跳过、停止或结果未知返回退出码 1；`--json` 错误写 stderr，原 `{code,message}` 外附 `data`，保留同一触发 ID、状态与退出码。等待超时或查询异常的 data 使用 `waitStatus`（timeout/interrupted/notFound/invalidResponse），不会编造任务终态；鉴权失败仍使用退出码 3。
+
+旧面板若未返回 triggerId，`run --wait` 在提交后明确报错，不会猜测最新一轮或重试。指定日志的响应必须确认相同 triggerId，否则拒绝输出；触发或日志被清理后也不会回退到其他轮次。普通 `task logs` 仍读取最新日志，可能属于先前运行；`completed` 不代表成功。`--tail` 在客户端截取，不减少服务端读取量或网络传输量。日志与任务字段不自动脱敏，应按需读取并避免向聊天中暴露敏感信息。
 
 ## Skill、构建与验证
 

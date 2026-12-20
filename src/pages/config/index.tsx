@@ -1,20 +1,15 @@
 import intl from 'react-intl-universal';
-import React, {
-  PureComponent,
-  Fragment,
-  useState,
-  useEffect,
-  useRef,
-} from 'react';
-import { Button, message, Modal, TreeSelect } from 'antd';
+import React, { useState, useEffect } from 'react';
+import { Button, message, Space, Switch, TreeSelect } from 'antd';
 import config from '@/utils/config';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { request } from '@/utils/http';
 import Editor from '@monaco-editor/react';
 import CodeMirror from '@uiw/react-codemirror';
 import { useOutletContext } from '@umijs/max';
 import { SharedContext } from '@/layouts';
 import { langs } from '@uiw/codemirror-extensions-langs';
+import { EditorView } from '@codemirror/view';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { getEditorMode } from '@/utils';
 
@@ -25,9 +20,13 @@ const Config = () => {
   const [title, setTitle] = useState('config.sh');
   const [select, setSelect] = useState('config.sh');
   const [data, setData] = useState<any[]>([]);
-  const editorRef = useRef<any>(null);
   const [confirmLoading, setConfirmLoading] = useState(false);
   const [language, setLanguage] = useState<string>('shell');
+  const [wordWrap, setWordWrap] = useState(
+    () =>
+      (localStorage.getItem('qinglong_editor_word_wrap') ??
+        localStorage.getItem('qinglong_config_word_wrap')) === 'true',
+  );
 
   const getConfig = (name: string) => {
     request
@@ -53,9 +52,7 @@ const Config = () => {
 
   const updateConfig = () => {
     setConfirmLoading(true);
-    const content = editorRef.current
-      ? editorRef.current.getValue().replace(/\r\n/g, '\n')
-      : value;
+    const content = value.replace(/\r\n/g, '\n');
 
     request
       .post(`${config.apiPrefix}configs/save`, { content, name: select })
@@ -90,7 +87,7 @@ const Config = () => {
 
   return (
     <PageContainer
-      className="ql-container-wrapper config-wrapper"
+      className="ql-container-wrapper config-wrapper editor-toolbar-wrapper"
       title={title}
       loading={loading}
       extra={[
@@ -98,12 +95,26 @@ const Config = () => {
           treeExpandAction="click"
           className="config-select"
           value={select}
-          dropdownStyle={{ maxHeight: 400, overflow: 'auto' }}
+          styles={{ popup: { root: { maxHeight: 400, overflow: 'auto' } } }}
           treeData={data}
           key="value"
           defaultValue="config.sh"
           onSelect={onSelect}
         />,
+        <Space key="word-wrap" size={8} className="editor-wrap-setting">
+          <span className="editor-wrap-label">{intl.get('自动换行')}</span>
+          <Switch
+            aria-label={intl.get('自动换行')}
+            checked={wordWrap}
+            onChange={(checked) => {
+              setWordWrap(checked);
+              localStorage.setItem(
+                'qinglong_editor_word_wrap',
+                String(checked),
+              );
+            }}
+          />
+        </Space>,
         <Button
           key="1"
           loading={confirmLoading}
@@ -121,7 +132,10 @@ const Config = () => {
         <CodeMirror
           value={value}
           theme={theme.includes('dark') ? 'dark' : 'light'}
-          extensions={[langs.shell()]}
+          extensions={[
+            langs.shell(),
+            ...(wordWrap ? [EditorView.lineWrapping] : []),
+          ]}
           onChange={(value) => {
             setValue(value);
           }}
@@ -136,10 +150,11 @@ const Config = () => {
             lineNumbersMinChars: 3,
             folding: false,
             glyphMargin: false,
-            accessibilitySupport: 'off'
+            accessibilitySupport: 'off',
+            wordWrap: wordWrap ? 'on' : 'off',
           }}
-          onMount={(editor) => {
-            editorRef.current = editor;
+          onChange={(value) => {
+            setValue(value ?? '');
           }}
         />
       )}
